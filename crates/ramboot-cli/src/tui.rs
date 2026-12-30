@@ -327,7 +327,35 @@ fn run_install_wizard(
     };
 
     let compat = PreflightChecker::new().evaluate_image(host, image.clone());
-    let mode_header = format_image_summary(pal, &image, &compat.guided.ready, &compat.kexec.ready);
+    let mut mode_header = format_image_summary(pal, &image, &compat.guided.ready, &compat.kexec.ready);
+
+    // Surface key caveats early (before users spend time picking targets).
+    let mut early_notes = Vec::new();
+    for f in compat
+        .guided
+        .findings
+        .iter()
+        .chain(compat.kexec.findings.iter())
+        .filter(|f| f.severity == CheckSeverity::Warning)
+    {
+        if !early_notes.contains(&f.message) {
+            early_notes.push(f.message.clone());
+        }
+    }
+    if host.root_mount.as_ref().is_some_and(|r| r.fstype.eq_ignore_ascii_case("btrfs"))
+        && compat.kexec.ready
+    {
+        early_notes.push(
+            "Root filesystem is `btrfs`; verify target distro initramfs supports btrfs loopback for kexec."
+                .to_string(),
+        );
+    }
+    if !early_notes.is_empty() {
+        mode_header.push_str(&format!("\n  {}", pal.warn("Heads-up:")));
+        for note in early_notes {
+            mode_header.push_str(&format!("\n    - {note}"));
+        }
+    }
 
     // Step 3: Pick mode.
     let guided_item = format!(
@@ -473,35 +501,86 @@ fn run_install_wizard(
             match strategy.apply(&apply_plan, &mut progress) {
                 Ok(state) => {
                     let report = strategy.verify(&state);
-                    println!();
-                    match report {
-                        Ok(r) if r.ok => {
-                            println!("{}", pal.ok("Prepared & verified successfully!"));
-                            for line in &r.details {
-                                println!("  {line}");
-                            }
-                            if state.mode == BootMode::Kexec {
-                                println!("\n  Jump now cleanly with: sudo systemctl kexec");
-                                println!("  Or cancel anytime with: sudo ramboot undo");
-                            } else {
-                                println!("\n  Reboot when ready (BootNext runs once; BootOrder untouched).");
-                                println!("  Or cancel anytime with: sudo ramboot undo");
-                            }
-                        }
+                    let mut summary_lines = Vec::new();
+                    let verify_ok = match &report {
                         Ok(r) => {
-                            println!("{}", pal.warn("Prepared, but verification reported issues:"));
+                            if r.ok {
+                                summary_lines.push(format!("  {}", pal.ok("Prepared & verified successfully!")));
+                            } else {
+                                summary_lines.push(format!(
+                                    "  {}",
+                                    pal.warn("Prepared, but verification reported issues:")
+                                ));
+                            }
                             for line in &r.details {
-                                println!("  {line}");
+                                summary_lines.push(format!("    {line}"));
+                            }
+                            r.ok
+                        }
+                        Err(e) => {
+                            summary_lines.push(format!("  {} {e}", pal.err("Verification error:")));
+                            false
+                        }
+                    };
+                    if state.mode == BootMode::Kexec {
+                        summary_lines.push(
+                            "\n  Jump when ready: sudo systemctl kexec  (ramboot NEVER reboots automatically)."
+                                .to_string(),
+                        );
+                    } else {
+                        summary_lines.push(
+                            "\n  Reboot when ready: BootNext runs ONCE and BootOrder is untouched."
+                                .to_string(),
+                        );
+                    }
+
+                    let post_actions = if verify_ok {
+                        vec![
+                            "Keep Prepared & Exit (do NOT reboot now)".to_string(),
+                            "Cancel & Undo Now (revert everything immediately)".to_string(),
+                        ]
+                    } else {
+                        vec![
+                            "Cancel & Undo Now (recommended — revert everything)".to_string(),
+                            "Keep Prepared & Exit anyway".to_string(),
+                        ]
+                    };
+
+                    let header = summary_lines.join("\n");
+                    if let Some(post_idx) = select_menu(
+                        guard,
+                        pal,
+                        "Preparation Complete — Next Action",
+                        &header,
+                        &post_actions,
+                    )? {
+                        let wants_cancel = if verify_ok { post_idx == 1 } else { post_idx == 0 };
+                        if wants_cancel {
+                            match strategy.undo(&state) {
+                                Ok(()) => show_message(
+                                    guard,
+                                    pal,
+                                    "Cancelled & Reverted",
+                                    "All staged files, boot entries / kexec buffers, and manifests were removed.",
+                                    false,
+                                ),
+                                Err(e) => show_message(
+                                    guard,
+                                    pal,
+                                    "Undo Failed",
+                                    &format!("{e}\nYou can retry manually with: sudo ramboot undo"),
+                                    true,
+                                ),
                             }
                         }
-                        Err(e) => println!("{} {e}", pal.err("Verification error:")),
                     }
+                    return Ok(());
                 }
                 Err(err) => {
                     println!("\n{} {err}", pal.err("Apply failed (rolled back):"));
+                    wait_any_key(guard, pal);
                 }
             }
-            wait_any_key(guard, pal);
         }
         _ => {}
     }

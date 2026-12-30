@@ -509,16 +509,31 @@ pub fn iso_fs_relative_path(
     Ok(path)
 }
 
-pub fn parse_findmnt_json(
-    text: &str,
-) -> Result<Option<(String, String, Option<String>, String, Option<String>, Option<String>)>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindmntRecord {
+    pub target: String,
+    pub source: String,
+    pub btrfs_subvol: Option<String>,
+    pub fstype: String,
+    pub uuid: Option<String>,
+    pub partuuid: Option<String>,
+}
+
+pub fn parse_findmnt_json(text: &str) -> Result<Option<FindmntRecord>> {
     let parsed: FindmntOutput = serde_json::from_str(text)
         .map_err(|e| RambootError::ParseError(format!("findmnt JSON parse error: {e}")))?;
     let Some(fs) = parsed.filesystems.into_iter().next() else {
         return Ok(None);
     };
     let (source, btrfs_subvol) = parse_findmnt_source_and_subvol(&fs.source);
-    Ok(Some((fs.target, source, btrfs_subvol, fs.fstype, fs.uuid, fs.partuuid)))
+    Ok(Some(FindmntRecord {
+        target: fs.target,
+        source,
+        btrfs_subvol,
+        fstype: fs.fstype,
+        uuid: fs.uuid,
+        partuuid: fs.partuuid,
+    }))
 }
 
 pub fn parse_partition_device(
@@ -620,13 +635,21 @@ pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<Stagin
             message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    let (mount_root, source, btrfs_subvol, fstype, uuid, partuuid) =
+    let record =
         parse_findmnt_json(&String::from_utf8_lossy(&output.stdout))?.ok_or_else(|| {
             RambootError::ParseError(format!(
                 "could not resolve mount point for `{}`",
                 canonical.display()
             ))
         })?;
+    let (mount_root, source, btrfs_subvol, fstype, uuid, partuuid) = (
+        record.target,
+        record.source,
+        record.btrfs_subvol,
+        record.fstype,
+        record.uuid,
+        record.partuuid,
+    );
 
     let part_info = host.partitions.iter().find(|p| p.path == source);
     let uuid = uuid.or_else(|| part_info.and_then(|p| p.uuid.clone()));
@@ -795,14 +818,13 @@ mod tests {
                 "partuuid": "efgh-5678"
             }]
         }"#;
-        let (target, source, subvol, fstype, uuid, partuuid) =
-            parse_findmnt_json(sample).unwrap().unwrap();
-        assert_eq!(target, "/");
-        assert_eq!(source, "/dev/nvme0n1p3");
-        assert_eq!(subvol.as_deref(), Some("/@"));
-        assert_eq!(fstype, "btrfs");
-        assert_eq!(uuid.as_deref(), Some("abcd-1234"));
-        assert_eq!(partuuid.as_deref(), Some("efgh-5678"));
+        let record = parse_findmnt_json(sample).unwrap().unwrap();
+        assert_eq!(record.target, "/");
+        assert_eq!(record.source, "/dev/nvme0n1p3");
+        assert_eq!(record.btrfs_subvol.as_deref(), Some("/@"));
+        assert_eq!(record.fstype, "btrfs");
+        assert_eq!(record.uuid.as_deref(), Some("abcd-1234"));
+        assert_eq!(record.partuuid.as_deref(), Some("efgh-5678"));
     }
 
     #[test]

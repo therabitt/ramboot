@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{RambootError, Result};
 use crate::guided::{
-    CommandRunner, SystemRunner, remove_owned_files, slug_for_distro, validate_safe_relative_path,
-    validate_staging_containment,
+    CommandRunner, SystemRunner, remove_owned_files, slug_for_distro, validate_initrd_file,
+    validate_kernel_header, validate_safe_relative_path, validate_staging_containment,
 };
 use crate::host::{
     HostSnapshot, StagingTarget, available_space_bytes, iso_fs_relative_path, probe_iso_label,
@@ -336,10 +336,22 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
         }
 
         if let Some(existing) = self.state_store.load()? {
-            return Err(RambootError::InvalidState(format!(
-                "an active prepared state already exists (mode {:?}); run `ramboot status` or `ramboot undo` first",
-                existing.mode
-            )));
+            let is_stale_kexec = existing.mode == BootMode::Kexec
+                && (self.kexec_loaded_probe)() == Some(false)
+                && existing
+                    .staging_dir
+                    .as_deref()
+                    .is_some_and(|dir| !Path::new(dir).exists());
+
+            if is_stale_kexec {
+                // Previous kexec session was cleared by a reboot (tmpfs + RAM buffer gone).
+                self.state_store.remove()?;
+            } else {
+                return Err(RambootError::InvalidState(format!(
+                    "an active prepared state already exists (mode {:?}); run `ramboot status` or `ramboot undo` first",
+                    existing.mode
+                )));
+            }
         }
 
         let staging_root = PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
@@ -455,6 +467,10 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
 
             let kernel_file = &staged_files[0];
             let initrd_file = &staged_files[1];
+
+            // Validate extracted kernel & initrd headers BEFORE calling `kexec -l`.
+            validate_kernel_header(Path::new(kernel_file), false)?;
+            validate_initrd_file(Path::new(initrd_file))?;
 
             step_idx += 1;
             progress.on_step(
@@ -686,7 +702,13 @@ mod tests {
                     let member = &args[dest_idx + 1];
                     let out_path = dest.join(member);
                     fs::create_dir_all(out_path.parent().unwrap())?;
-                    fs::write(&out_path, b"boot-data-12")?;
+                    if member.contains("vmlinuz") {
+                        let mut bz = vec![0u8; 0x210];
+                        bz[0x202..0x206].copy_from_slice(b"HdrS");
+                        fs::write(&out_path, &bz)?;
+                    } else {
+                        fs::write(&out_path, b"boot-data-12")?;
+                    }
                     Ok(CommandOutput {
                         success: true,
                         stdout: String::new(),
@@ -798,7 +820,7 @@ mod tests {
             image_size_bytes: 1024,
             distro,
             kernel_path: kernel.into(),
-            kernel_size_bytes: 12,
+            kernel_size_bytes: 0x210,
             initrd_path: initrd.into(),
             initrd_size_bytes: 12,
             rootfs_path: rootfs.into(),
@@ -807,7 +829,7 @@ mod tests {
                 path: rootfs.into(),
                 size_bytes: 512,
             }],
-            total_staged_bytes: 536,
+            total_staged_bytes: 0x210 + 12 + 512,
             ram_boot_param: flag.into(),
             recommended_cmdline: cmdline.into(),
             min_ram_bytes: 512 * MIB,
@@ -1044,6 +1066,84 @@ mod tests {
                 )
                 .is_err()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_clears_stale_kexec_manifest_after_reboot() {
+        let base = std::env::temp_dir().join(format!("ramboot_kexec_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let iso_dir = base.join("iso");
+        let workdir = base.join("run");
+        let state_path = base.join("state/state.json");
+        fs::create_dir_all(&iso_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let iso_file = iso_dir.join("arch.iso");
+        fs::write(&iso_file, b"fake-iso").unwrap();
+
+        // Simulate a leftover manifest from a previous kexec session whose tmpfs dir
+        // and kernel kexec buffer were cleared by a reboot.
+        let store = StateStore::new(&state_path);
+        store
+            .save(&AppliedState {
+                schema_version: STATE_SCHEMA_VERSION,
+                mode: BootMode::Kexec,
+                source_image: iso_file.to_string_lossy().to_string(),
+                staging_root: Some(workdir.to_string_lossy().to_string()),
+                staging_dir: Some(workdir.join("ramboot/arch-live").to_string_lossy().to_string()),
+                staged_files: Vec::new(),
+                file_records: Vec::new(),
+                efi_boot_num: None,
+                efi_label: None,
+                boot_next_armed: false,
+                keep_rescue: false,
+                created_at_unix: 0,
+            })
+            .unwrap();
+
+        let mock = MockKexecRunner::new(false);
+        let probe_state = mock.state.clone();
+        let strategy = KexecStrategy::with_runner_and_probe(
+            mock.clone(),
+            store,
+            move || Some(probe_state.borrow().loaded),
+        );
+
+        let target = StagingTarget {
+            input_path: iso_file.to_string_lossy().to_string(),
+            mount_root: iso_dir.to_string_lossy().to_string(),
+            source: "/dev/vda2".into(),
+            btrfs_subvol: Some("/@home".into()),
+            fstype: "btrfs".into(),
+            uuid: Some("aaaa-bbbb".into()),
+            partuuid: None,
+            disk_path: Some("/dev/vda".into()),
+            part_number: Some(2),
+            available_bytes: 10 * 1024 * MIB,
+        };
+
+        let image = sample_image(DistroFamily::Arch, iso_file.to_string_lossy().to_string());
+        let plan = strategy
+            .plan_with_iso_target(
+                &sample_host(LockdownMode::None),
+                &PlanRequest {
+                    image,
+                    staging_target: Some(workdir.clone()),
+                    keep_rescue: false,
+                    dry_run: false,
+                },
+                &target,
+                &workdir,
+                Some(2 * 1024 * MIB),
+                None,
+            )
+            .unwrap();
+
+        // Should succeed instead of blocking on the stale post-reboot manifest.
+        let applied = strategy.apply(&plan, &mut NoopProgress).unwrap();
+        assert_eq!(applied.mode, BootMode::Kexec);
+        assert!(mock.state.borrow().loaded);
 
         let _ = fs::remove_dir_all(&base);
     }

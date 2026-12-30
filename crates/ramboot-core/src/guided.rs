@@ -528,6 +528,14 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 });
             }
 
+            // Validate staged kernel & initrd headers BEFORE touching UEFI NVRAM.
+            if let Some(kernel_rec) = file_records.first() {
+                validate_kernel_header(Path::new(&kernel_rec.absolute_path), true)?;
+            }
+            if let Some(initrd_rec) = file_records.get(1) {
+                validate_initrd_file(Path::new(&initrd_rec.absolute_path))?;
+            }
+
             // Create EFI entry WITHOUT modifying BootOrder.
             step_idx += 1;
             progress.on_step(
@@ -754,6 +762,159 @@ fn short_distro_name(distro: DistroFamily) -> &'static str {
     }
 }
 
+/// Validates that a staged kernel image has a recognizable bootable header.
+///
+/// For UEFI `BootNext` (`require_efi_stub = true`), the kernel must contain a
+/// valid PE/COFF header: `MZ` at offset `0x00`, a bounds-checked `e_lfanew`
+/// pointer at offset `0x3c..0x40`, and the `PE\0\0` signature at `e_lfanew`.
+/// For `kexec`, accepts a valid PE/COFF header, x86 Linux bzImage `HdrS`
+/// (at offset `0x202`), or ELF (`\x7fELF`).
+pub fn validate_kernel_header(path: &Path, require_efi_stub: bool) -> Result<()> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut buf = [0u8; 0x210];
+    let n = file.read(&mut buf)?;
+    if n < 4 {
+        return Err(RambootError::VerificationFailed(format!(
+            "kernel file `{}` is empty or truncated ({n} bytes)",
+            path.display()
+        )));
+    }
+
+    let has_pe = has_valid_pe_signature(&mut file, file_len, &buf[..n]);
+    let has_elf = &buf[0..4] == b"\x7fELF";
+    let has_bzimage = n >= 0x206 && &buf[0x202..0x206] == b"HdrS";
+
+    if require_efi_stub {
+        if !has_pe {
+            return Err(RambootError::VerificationFailed(format!(
+                "kernel `{}` does not have a valid PE/COFF (`MZ` + `PE\\0\\0`) header required for direct UEFI EFISTUB boot",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    if !has_pe && !has_bzimage && !has_elf {
+        return Err(RambootError::VerificationFailed(format!(
+            "kernel `{}` does not match any recognized Linux kernel header (PE/COFF, bzImage `HdrS`, or `ELF`)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_len: u64,
+    prefix: &[u8],
+) -> bool {
+    const COFF_HEADER_LEN: u64 = 20;
+    const PE_SIG_LEN: u64 = 4;
+    const MIN_PE32_OPT_LEN: u64 = 96;
+    const MIN_PE32_PLUS_OPT_LEN: u64 = 112;
+    const SECTION_HEADER_LEN: u64 = 40;
+    const IMAGE_SUBSYSTEM_EFI_APPLICATION: u16 = 10;
+
+    if prefix.len() < 0x40 || prefix[0] != b'M' || prefix[1] != b'Z' {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([
+        prefix[0x3c],
+        prefix[0x3d],
+        prefix[0x3e],
+        prefix[0x3f],
+    ]) as u64;
+    if e_lfanew < 0x40 {
+        return false;
+    }
+
+    // Need PE signature (4 bytes) + COFF file header (20 bytes).
+    let Some(opt_start) = e_lfanew.checked_add(PE_SIG_LEN + COFF_HEADER_LEN) else {
+        return false;
+    };
+    if opt_start > file_len {
+        return false;
+    }
+
+    let mut pe_and_coff = [0u8; 24];
+    if !read_at(reader, prefix, e_lfanew, &mut pe_and_coff) {
+        return false;
+    }
+    if &pe_and_coff[0..4] != b"PE\0\0" {
+        return false;
+    }
+
+    let coff = &pe_and_coff[4..24];
+    let num_sections = u16::from_le_bytes([coff[2], coff[3]]) as u64;
+    let size_of_optional_header = u16::from_le_bytes([coff[16], coff[17]]) as u64;
+    if num_sections == 0 || size_of_optional_header < MIN_PE32_OPT_LEN {
+        return false;
+    }
+
+    let Some(section_table_start) = opt_start.checked_add(size_of_optional_header) else {
+        return false;
+    };
+    let Some(section_table_len) = num_sections.checked_mul(SECTION_HEADER_LEN) else {
+        return false;
+    };
+    let Some(headers_end) = section_table_start.checked_add(section_table_len) else {
+        return false;
+    };
+    if headers_end > file_len {
+        return false;
+    }
+
+    // Read Optional Header prefix up to and including Subsystem (offset 68..70).
+    let mut opt_prefix = [0u8; 70];
+    if !read_at(reader, prefix, opt_start, &mut opt_prefix) {
+        return false;
+    }
+    let magic = u16::from_le_bytes([opt_prefix[0], opt_prefix[1]]);
+    let min_opt_len = match magic {
+        0x010b => MIN_PE32_OPT_LEN,
+        0x020b => MIN_PE32_PLUS_OPT_LEN,
+        _ => return false,
+    };
+    if size_of_optional_header < min_opt_len {
+        return false;
+    }
+
+    let subsystem = u16::from_le_bytes([opt_prefix[68], opt_prefix[69]]);
+    subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION
+}
+
+fn read_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    prefix: &[u8],
+    offset: u64,
+    out: &mut [u8],
+) -> bool {
+    if let Some(end) = offset.checked_add(out.len() as u64)
+        && end as usize <= prefix.len()
+    {
+        out.copy_from_slice(&prefix[offset as usize..end as usize]);
+        return true;
+    }
+    if reader.seek(std::io::SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+    reader.read_exact(out).is_ok()
+}
+
+/// Ensures an extracted initrd/initramfs file is present and non-empty.
+pub fn validate_initrd_file(path: &Path) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(RambootError::VerificationFailed(format!(
+            "initrd file `{}` is empty or not a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a relative path from an ISO or manifest so it cannot escape the staging dir.
 pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
@@ -958,7 +1119,7 @@ pub(crate) fn remove_owned_files(staging_dir: &Path, files: &[PathBuf]) {
 
     // Remove deepest empty directories first, stopping at `staging_dir`.
     let mut dirs: Vec<PathBuf> = parent_dirs.into_iter().collect();
-    dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
     for dir in dirs {
         if dir.starts_with(staging_dir) {
             let _ = fs::remove_dir(&dir);
@@ -1137,20 +1298,44 @@ mod tests {
         }
     }
 
+    fn write_synthetic_pe(buf: &mut [u8], pe_offset: usize, subsystem: u16, num_sections: u16) {
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf[0x3c..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+        buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        // COFF file header (20 bytes)
+        let coff = pe_offset + 4;
+        buf[coff + 2..coff + 4].copy_from_slice(&num_sections.to_le_bytes());
+        buf[coff + 16..coff + 18].copy_from_slice(&(112u16).to_le_bytes()); // SizeOfOptionalHeader (PE32+)
+        // Optional header (PE32+ = 0x020b)
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+    }
+
+    fn synthetic_efistub_kernel() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x210];
+        write_synthetic_pe(&mut buf, 0x40, 10, 1);
+        buf[0x202..0x206].copy_from_slice(b"HdrS");
+        buf
+    }
+
     fn create_mock_arch_dir(base: &Path) -> ImageDescriptor {
         let _ = fs::remove_dir_all(base);
         fs::create_dir_all(base.join("arch/boot/x86_64")).unwrap();
         fs::create_dir_all(base.join("arch/x86_64")).unwrap();
-        fs::write(base.join("arch/boot/x86_64/vmlinuz-linux"), b"kernel-bytes").unwrap();
+        let kernel = synthetic_efistub_kernel();
+        let kernel_len = kernel.len() as u64;
+        fs::write(base.join("arch/boot/x86_64/vmlinuz-linux"), &kernel).unwrap();
         fs::write(base.join("arch/boot/x86_64/initramfs-linux.img"), b"initrd-bytes").unwrap();
         fs::write(base.join("arch/x86_64/airootfs.sfs"), b"squashfs-bytes").unwrap();
 
         ImageDescriptor {
             source_path: base.to_string_lossy().to_string(),
-            image_size_bytes: 38,
+            image_size_bytes: kernel_len + 12 + 14,
             distro: DistroFamily::Arch,
             kernel_path: "arch/boot/x86_64/vmlinuz-linux".into(),
-            kernel_size_bytes: 12,
+            kernel_size_bytes: kernel_len,
             initrd_path: "arch/boot/x86_64/initramfs-linux.img".into(),
             initrd_size_bytes: 12,
             rootfs_path: "arch/x86_64/airootfs.sfs".into(),
@@ -1159,7 +1344,7 @@ mod tests {
                 path: "arch/x86_64/airootfs.sfs".into(),
                 size_bytes: 14,
             }],
-            total_staged_bytes: 38,
+            total_staged_bytes: kernel_len + 12 + 14,
             ram_boot_param: "copytoram".into(),
             recommended_cmdline: "copytoram".into(),
             min_ram_bytes: 512 * MIB,
@@ -1417,6 +1602,90 @@ mod tests {
         assert!(!staging_dir.exists());
         assert!(!stage_root.join("ramboot").exists());
         assert!(stage_root.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_kernel_and_initrd_headers() {
+        let base = std::env::temp_dir().join(format!("ramboot_hdr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Valid EFI stub kernel passes both strict and kexec checks.
+        let efistub = base.join("vmlinuz-efi");
+        fs::write(&efistub, synthetic_efistub_kernel()).unwrap();
+        assert!(validate_kernel_header(&efistub, true).is_ok());
+        assert!(validate_kernel_header(&efistub, false).is_ok());
+
+        // Valid PE32+ EFI application located beyond the initial 0x210 prefix also passes.
+        let mut far_pe = vec![0u8; 0x500];
+        write_synthetic_pe(&mut far_pe, 0x300, 10, 2);
+        let far_pe_path = base.join("vmlinuz-far-pe");
+        fs::write(&far_pe_path, &far_pe).unwrap();
+        assert!(validate_kernel_header(&far_pe_path, true).is_ok());
+
+        // Truncated PE (only MZ + e_lfanew + PE\0\0, missing COFF/Optional header) is rejected.
+        let trunc_pe = base.join("pe-trunc");
+        let mut trunc = vec![0u8; 0x60];
+        trunc[0] = b'M';
+        trunc[1] = b'Z';
+        trunc[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        trunc[0x40..0x44].copy_from_slice(b"PE\0\0");
+        fs::write(&trunc_pe, &trunc).unwrap();
+        assert!(validate_kernel_header(&trunc_pe, true).is_err());
+        assert!(validate_kernel_header(&trunc_pe, false).is_err());
+
+        // Non-EFI PE subsystem (e.g. Windows GUI = 2) is rejected.
+        let gui_pe = base.join("pe-gui");
+        let mut gui = vec![0u8; 0x210];
+        write_synthetic_pe(&mut gui, 0x40, 2, 1);
+        fs::write(&gui_pe, &gui).unwrap();
+        assert!(validate_kernel_header(&gui_pe, true).is_err());
+        assert!(validate_kernel_header(&gui_pe, false).is_err());
+
+        // MZ-only file (no valid PE\0\0 signature) is rejected for both.
+        let mz_only = base.join("mz-fake");
+        let mut fake = vec![0u8; 0x100];
+        fake[0] = b'M';
+        fake[1] = b'Z';
+        fake[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        fake[0x40..0x44].copy_from_slice(b"NOPE");
+        fs::write(&mz_only, &fake).unwrap();
+        assert!(validate_kernel_header(&mz_only, true).is_err());
+        assert!(validate_kernel_header(&mz_only, false).is_err());
+
+        // Out-of-bounds e_lfanew is rejected safely without panicking.
+        let oob_pe = base.join("mz-oob");
+        let mut oob = vec![0u8; 0x80];
+        oob[0] = b'M';
+        oob[1] = b'Z';
+        oob[0x3c..0x40].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        fs::write(&oob_pe, &oob).unwrap();
+        assert!(validate_kernel_header(&oob_pe, true).is_err());
+        assert!(validate_kernel_header(&oob_pe, false).is_err());
+
+        // Plain bzImage (no MZ) passes kexec check, rejected for direct UEFI stub.
+        let mut bz = vec![0u8; 0x210];
+        bz[0x202..0x206].copy_from_slice(b"HdrS");
+        let bz_path = base.join("vmlinuz-bz");
+        fs::write(&bz_path, &bz).unwrap();
+        assert!(validate_kernel_header(&bz_path, true).is_err());
+        assert!(validate_kernel_header(&bz_path, false).is_ok());
+
+        // Garbage text file rejected for both.
+        let bad = base.join("not-a-kernel");
+        fs::write(&bad, b"hello world not a kernel").unwrap();
+        assert!(validate_kernel_header(&bad, true).is_err());
+        assert!(validate_kernel_header(&bad, false).is_err());
+
+        // Empty initrd rejected; non-empty accepted.
+        let empty_initrd = base.join("empty.img");
+        fs::write(&empty_initrd, b"").unwrap();
+        assert!(validate_initrd_file(&empty_initrd).is_err());
+        let ok_initrd = base.join("ok.img");
+        fs::write(&ok_initrd, b"initramfs").unwrap();
+        assert!(validate_initrd_file(&ok_initrd).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

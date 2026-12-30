@@ -150,10 +150,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let state_store = make_state_store(opts.value("--state"));
             cmd_status(state_store, opts.has("--verify"), opts.has("--json"))
         }
-        "undo" => {
+        "undo" | "cancel" => {
             let opts = parse_args(rest, &["--json", "--yes", "--state"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `undo`", opts.positionals[0]).into());
+                return Err(format!("unexpected argument `{}` for `{command}`", opts.positionals[0]).into());
             }
             let state_store = make_state_store(opts.value("--state"));
             cmd_undo(state_store, opts.has("--yes"), opts.has("--json"))
@@ -702,6 +702,21 @@ fn cmd_cleanup(
         return Ok(());
     }
 
+    // Fail fast on `--keep-rescue` before prompting the user for confirmation.
+    if !force {
+        let rescue_blocked = discovery
+            .active_manifest
+            .iter()
+            .chain(discovery.staged_manifests.iter())
+            .any(|m| m.state.keep_rescue);
+        if rescue_blocked {
+            return Err(
+                "one or more entries are marked `--keep-rescue`; verify your new OS boots cleanly, then re-run with `--force`"
+                    .into(),
+            );
+        }
+    }
+
     if !yes {
         if json {
             return Err("refusing interactive confirmation with `--json`; pass `--yes`".into());
@@ -899,6 +914,7 @@ fn print_help() {
            ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]\n\
            ramboot status [--verify] [--state <path>] [--json]\n\
            ramboot undo [--yes] [--state <path>] [--json]\n\
+           ramboot cancel [--yes] [--state <path>] [--json]  (alias for `undo`)\n\
            ramboot cleanup [--force] [--yes] [--state <path>] [--json]\n\
            ramboot help\n\
            ramboot --version\n\
