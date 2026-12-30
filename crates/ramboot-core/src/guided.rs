@@ -810,6 +810,13 @@ fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     file_len: u64,
     prefix: &[u8],
 ) -> bool {
+    const COFF_HEADER_LEN: u64 = 20;
+    const PE_SIG_LEN: u64 = 4;
+    const MIN_PE32_OPT_LEN: u64 = 96;
+    const MIN_PE32_PLUS_OPT_LEN: u64 = 112;
+    const SECTION_HEADER_LEN: u64 = 40;
+    const IMAGE_SUBSYSTEM_EFI_APPLICATION: u16 = 10;
+
     if prefix.len() < 0x40 || prefix[0] != b'M' || prefix[1] != b'Z' {
         return false;
     }
@@ -822,28 +829,78 @@ fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     if e_lfanew < 0x40 {
         return false;
     }
-    let Some(sig_end) = e_lfanew.checked_add(4) else {
+
+    // Need PE signature (4 bytes) + COFF file header (20 bytes).
+    let Some(opt_start) = e_lfanew.checked_add(PE_SIG_LEN + COFF_HEADER_LEN) else {
         return false;
     };
-    if sig_end > file_len {
+    if opt_start > file_len {
         return false;
     }
 
-    let mut sig = [0u8; 4];
-    if let Some(end) = e_lfanew.checked_add(4)
+    let mut pe_and_coff = [0u8; 24];
+    if !read_at(reader, prefix, e_lfanew, &mut pe_and_coff) {
+        return false;
+    }
+    if &pe_and_coff[0..4] != b"PE\0\0" {
+        return false;
+    }
+
+    let coff = &pe_and_coff[4..24];
+    let num_sections = u16::from_le_bytes([coff[2], coff[3]]) as u64;
+    let size_of_optional_header = u16::from_le_bytes([coff[16], coff[17]]) as u64;
+    if num_sections == 0 || size_of_optional_header < MIN_PE32_OPT_LEN {
+        return false;
+    }
+
+    let Some(section_table_start) = opt_start.checked_add(size_of_optional_header) else {
+        return false;
+    };
+    let Some(section_table_len) = num_sections.checked_mul(SECTION_HEADER_LEN) else {
+        return false;
+    };
+    let Some(headers_end) = section_table_start.checked_add(section_table_len) else {
+        return false;
+    };
+    if headers_end > file_len {
+        return false;
+    }
+
+    // Read Optional Header prefix up to and including Subsystem (offset 68..70).
+    let mut opt_prefix = [0u8; 70];
+    if !read_at(reader, prefix, opt_start, &mut opt_prefix) {
+        return false;
+    }
+    let magic = u16::from_le_bytes([opt_prefix[0], opt_prefix[1]]);
+    let min_opt_len = match magic {
+        0x010b => MIN_PE32_OPT_LEN,
+        0x020b => MIN_PE32_PLUS_OPT_LEN,
+        _ => return false,
+    };
+    if size_of_optional_header < min_opt_len {
+        return false;
+    }
+
+    let subsystem = u16::from_le_bytes([opt_prefix[68], opt_prefix[69]]);
+    subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION
+}
+
+fn read_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    prefix: &[u8],
+    offset: u64,
+    out: &mut [u8],
+) -> bool {
+    if let Some(end) = offset.checked_add(out.len() as u64)
         && end as usize <= prefix.len()
     {
-        sig.copy_from_slice(&prefix[e_lfanew as usize..end as usize]);
-        return &sig == b"PE\0\0";
+        out.copy_from_slice(&prefix[offset as usize..end as usize]);
+        return true;
     }
-
-    if reader.seek(std::io::SeekFrom::Start(e_lfanew)).is_err() {
+    if reader.seek(std::io::SeekFrom::Start(offset)).is_err() {
         return false;
     }
-    if reader.read_exact(&mut sig).is_err() {
-        return false;
-    }
-    &sig == b"PE\0\0"
+    reader.read_exact(out).is_ok()
 }
 
 /// Ensures an extracted initrd/initramfs file is present and non-empty.
@@ -1241,13 +1298,24 @@ mod tests {
         }
     }
 
-    fn synthetic_efistub_kernel() -> Vec<u8> {
-        let mut buf = vec![0u8; 0x210];
+    fn write_synthetic_pe(buf: &mut [u8], pe_offset: usize, subsystem: u16, num_sections: u16) {
         buf[0] = b'M';
         buf[1] = b'Z';
-        // e_lfanew = 0x40, pointing to PE\0\0 signature.
-        buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x3c..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+        buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        // COFF file header (20 bytes)
+        let coff = pe_offset + 4;
+        buf[coff + 2..coff + 4].copy_from_slice(&num_sections.to_le_bytes());
+        buf[coff + 16..coff + 18].copy_from_slice(&(112u16).to_le_bytes()); // SizeOfOptionalHeader (PE32+)
+        // Optional header (PE32+ = 0x020b)
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+    }
+
+    fn synthetic_efistub_kernel() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x210];
+        write_synthetic_pe(&mut buf, 0x40, 10, 1);
         buf[0x202..0x206].copy_from_slice(b"HdrS");
         buf
     }
@@ -1550,15 +1618,31 @@ mod tests {
         assert!(validate_kernel_header(&efistub, true).is_ok());
         assert!(validate_kernel_header(&efistub, false).is_ok());
 
-        // Valid PE signature located beyond the initial 0x210 prefix also passes.
-        let mut far_pe = vec![0u8; 0x400];
-        far_pe[0] = b'M';
-        far_pe[1] = b'Z';
-        far_pe[0x3c..0x40].copy_from_slice(&0x300u32.to_le_bytes());
-        far_pe[0x300..0x304].copy_from_slice(b"PE\0\0");
+        // Valid PE32+ EFI application located beyond the initial 0x210 prefix also passes.
+        let mut far_pe = vec![0u8; 0x500];
+        write_synthetic_pe(&mut far_pe, 0x300, 10, 2);
         let far_pe_path = base.join("vmlinuz-far-pe");
         fs::write(&far_pe_path, &far_pe).unwrap();
         assert!(validate_kernel_header(&far_pe_path, true).is_ok());
+
+        // Truncated PE (only MZ + e_lfanew + PE\0\0, missing COFF/Optional header) is rejected.
+        let trunc_pe = base.join("pe-trunc");
+        let mut trunc = vec![0u8; 0x60];
+        trunc[0] = b'M';
+        trunc[1] = b'Z';
+        trunc[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        trunc[0x40..0x44].copy_from_slice(b"PE\0\0");
+        fs::write(&trunc_pe, &trunc).unwrap();
+        assert!(validate_kernel_header(&trunc_pe, true).is_err());
+        assert!(validate_kernel_header(&trunc_pe, false).is_err());
+
+        // Non-EFI PE subsystem (e.g. Windows GUI = 2) is rejected.
+        let gui_pe = base.join("pe-gui");
+        let mut gui = vec![0u8; 0x210];
+        write_synthetic_pe(&mut gui, 0x40, 2, 1);
+        fs::write(&gui_pe, &gui).unwrap();
+        assert!(validate_kernel_header(&gui_pe, true).is_err());
+        assert!(validate_kernel_header(&gui_pe, false).is_err());
 
         // MZ-only file (no valid PE\0\0 signature) is rejected for both.
         let mz_only = base.join("mz-fake");
