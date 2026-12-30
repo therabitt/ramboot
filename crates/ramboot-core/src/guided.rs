@@ -764,42 +764,86 @@ fn short_distro_name(distro: DistroFamily) -> &'static str {
 
 /// Validates that a staged kernel image has a recognizable bootable header.
 ///
-/// For UEFI `BootNext` (`require_efi_stub = true`), the kernel must start with
-/// a PE/COFF `MZ` header so UEFI firmware can execute it directly as an EFISTUB.
-/// For `kexec`, accepts PE/COFF `MZ`, x86 Linux bzImage `HdrS` (at offset `0x202`),
-/// or ELF (`\x7fELF`).
+/// For UEFI `BootNext` (`require_efi_stub = true`), the kernel must contain a
+/// valid PE/COFF header: `MZ` at offset `0x00`, a bounds-checked `e_lfanew`
+/// pointer at offset `0x3c..0x40`, and the `PE\0\0` signature at `e_lfanew`.
+/// For `kexec`, accepts a valid PE/COFF header, x86 Linux bzImage `HdrS`
+/// (at offset `0x202`), or ELF (`\x7fELF`).
 pub fn validate_kernel_header(path: &Path, require_efi_stub: bool) -> Result<()> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut buf = [0u8; 0x210];
     let n = file.read(&mut buf)?;
-    if n < 2 {
+    if n < 4 {
         return Err(RambootError::VerificationFailed(format!(
             "kernel file `{}` is empty or truncated ({n} bytes)",
             path.display()
         )));
     }
-    let has_mz = buf[0] == b'M' && buf[1] == b'Z';
-    let has_elf = n >= 4 && &buf[0..4] == b"\x7fELF";
+
+    let has_pe = has_valid_pe_signature(&mut file, file_len, &buf[..n]);
+    let has_elf = &buf[0..4] == b"\x7fELF";
     let has_bzimage = n >= 0x206 && &buf[0x202..0x206] == b"HdrS";
 
     if require_efi_stub {
-        if !has_mz {
+        if !has_pe {
             return Err(RambootError::VerificationFailed(format!(
-                "kernel `{}` is missing PE/COFF (`MZ`) header required for direct UEFI EFISTUB boot",
+                "kernel `{}` does not have a valid PE/COFF (`MZ` + `PE\\0\\0`) header required for direct UEFI EFISTUB boot",
                 path.display()
             )));
         }
         return Ok(());
     }
 
-    if !has_mz && !has_bzimage && !has_elf {
+    if !has_pe && !has_bzimage && !has_elf {
         return Err(RambootError::VerificationFailed(format!(
-            "kernel `{}` does not match any recognized Linux kernel header (`MZ`, bzImage `HdrS`, or `ELF`)",
+            "kernel `{}` does not match any recognized Linux kernel header (PE/COFF, bzImage `HdrS`, or `ELF`)",
             path.display()
         )));
     }
     Ok(())
+}
+
+fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_len: u64,
+    prefix: &[u8],
+) -> bool {
+    if prefix.len() < 0x40 || prefix[0] != b'M' || prefix[1] != b'Z' {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([
+        prefix[0x3c],
+        prefix[0x3d],
+        prefix[0x3e],
+        prefix[0x3f],
+    ]) as u64;
+    if e_lfanew < 0x40 {
+        return false;
+    }
+    let Some(sig_end) = e_lfanew.checked_add(4) else {
+        return false;
+    };
+    if sig_end > file_len {
+        return false;
+    }
+
+    let mut sig = [0u8; 4];
+    if let Some(end) = e_lfanew.checked_add(4)
+        && end as usize <= prefix.len()
+    {
+        sig.copy_from_slice(&prefix[e_lfanew as usize..end as usize]);
+        return &sig == b"PE\0\0";
+    }
+
+    if reader.seek(std::io::SeekFrom::Start(e_lfanew)).is_err() {
+        return false;
+    }
+    if reader.read_exact(&mut sig).is_err() {
+        return false;
+    }
+    &sig == b"PE\0\0"
 }
 
 /// Ensures an extracted initrd/initramfs file is present and non-empty.
@@ -1201,6 +1245,9 @@ mod tests {
         let mut buf = vec![0u8; 0x210];
         buf[0] = b'M';
         buf[1] = b'Z';
+        // e_lfanew = 0x40, pointing to PE\0\0 signature.
+        buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
         buf[0x202..0x206].copy_from_slice(b"HdrS");
         buf
     }
@@ -1502,6 +1549,37 @@ mod tests {
         fs::write(&efistub, synthetic_efistub_kernel()).unwrap();
         assert!(validate_kernel_header(&efistub, true).is_ok());
         assert!(validate_kernel_header(&efistub, false).is_ok());
+
+        // Valid PE signature located beyond the initial 0x210 prefix also passes.
+        let mut far_pe = vec![0u8; 0x400];
+        far_pe[0] = b'M';
+        far_pe[1] = b'Z';
+        far_pe[0x3c..0x40].copy_from_slice(&0x300u32.to_le_bytes());
+        far_pe[0x300..0x304].copy_from_slice(b"PE\0\0");
+        let far_pe_path = base.join("vmlinuz-far-pe");
+        fs::write(&far_pe_path, &far_pe).unwrap();
+        assert!(validate_kernel_header(&far_pe_path, true).is_ok());
+
+        // MZ-only file (no valid PE\0\0 signature) is rejected for both.
+        let mz_only = base.join("mz-fake");
+        let mut fake = vec![0u8; 0x100];
+        fake[0] = b'M';
+        fake[1] = b'Z';
+        fake[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        fake[0x40..0x44].copy_from_slice(b"NOPE");
+        fs::write(&mz_only, &fake).unwrap();
+        assert!(validate_kernel_header(&mz_only, true).is_err());
+        assert!(validate_kernel_header(&mz_only, false).is_err());
+
+        // Out-of-bounds e_lfanew is rejected safely without panicking.
+        let oob_pe = base.join("mz-oob");
+        let mut oob = vec![0u8; 0x80];
+        oob[0] = b'M';
+        oob[1] = b'Z';
+        oob[0x3c..0x40].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        fs::write(&oob_pe, &oob).unwrap();
+        assert!(validate_kernel_header(&oob_pe, true).is_err());
+        assert!(validate_kernel_header(&oob_pe, false).is_err());
 
         // Plain bzImage (no MZ) passes kexec check, rejected for direct UEFI stub.
         let mut bz = vec![0u8; 0x210];
