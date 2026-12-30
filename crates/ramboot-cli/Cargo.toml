@@ -1,0 +1,13 @@
+[package]
+name = "ramboot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ramboot"
+path = "src/main.rs"
+
+[dependencies]
+ramboot-core = { path = "../ramboot-core" }
+serde_json.workspace = true
