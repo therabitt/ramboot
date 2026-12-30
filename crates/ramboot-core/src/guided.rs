@@ -27,7 +27,9 @@ use crate::strategy::{
 const MIB: u64 = 1024 * 1024;
 /// Extra safety headroom for FAT32 cluster rounding and metadata.
 const STAGING_HEADROOM_BYTES: u64 = 64 * MIB;
-const RAMBOOT_DIR_NAME: &str = "ramboot";
+pub const RAMBOOT_DIR_NAME: &str = "ramboot";
+pub const STAGING_MANIFEST_NAME: &str = "ramboot-manifest.json";
+pub const RESCUE_README_NAME: &str = "RAMBOOT_RESCUE_README.txt";
 
 /// Command abstraction so unit tests can verify every `efibootmgr` and `bsdtar`
 /// invocation (including rollback) without touching firmware NVRAM.
@@ -425,8 +427,8 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 }
             })?;
 
-            let mut file_records = Vec::with_capacity(plan.staged_entries.len());
-            let mut staged_files = Vec::with_capacity(plan.staged_entries.len());
+            let mut file_records = Vec::with_capacity(plan.staged_entries.len() + 1);
+            let mut staged_files = Vec::with_capacity(plan.staged_entries.len() + 1);
 
             for entry in &plan.staged_entries {
                 step_idx += 1;
@@ -501,6 +503,31 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 });
             }
 
+            if plan.keep_rescue {
+                let readme_path = staging_dir.join(RESCUE_README_NAME);
+                let content = format!(
+                    "RAMBOOT RESCUE PARTITION — DO NOT FORMAT OR WIPE YET\n\
+                     ====================================================\n\
+                     This folder contains a staged live OS prepared by `ramboot`.\n\
+                     Source image: {}\n\
+                     EFI label:    {efi_label}\n\
+                     \n\
+                     After your new OS boots cleanly and you no longer need this rescue entry:\n\
+                       sudo ramboot cleanup --force\n",
+                    plan.image_path
+                );
+                fs::write(&readme_path, content.as_bytes())?;
+                created_files.push(readme_path.clone());
+                let hash = sha256_file(&readme_path)?;
+                staged_files.push(readme_path.to_string_lossy().to_string());
+                file_records.push(StagedFileRecord {
+                    relative_path: RESCUE_README_NAME.to_string(),
+                    absolute_path: readme_path.to_string_lossy().to_string(),
+                    size_bytes: content.len() as u64,
+                    sha256: hash,
+                });
+            }
+
             // Create EFI entry WITHOUT modifying BootOrder.
             step_idx += 1;
             progress.on_step(
@@ -566,6 +593,15 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 &format!("Writing state manifest {}", self.state_store.path().display()),
             );
             self.state_store.save(&state)?;
+
+            // Write a portable copy on the staging partition so `ramboot cleanup`
+            // can discover it even after a clean OS install wipes the old rootfs.
+            let portable_manifest = staging_dir.join(STAGING_MANIFEST_NAME);
+            if let Ok(json) = serde_json::to_vec_pretty(&state)
+                && fs::write(&portable_manifest, json).is_ok()
+            {
+                created_files.push(portable_manifest);
+            }
             Ok(state)
         })();
 
@@ -690,7 +726,8 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             let root_path = Path::new(root);
             let dir_path = Path::new(dir);
             validate_staging_containment(root_path, dir_path)?;
-            let paths: Vec<PathBuf> = state.staged_files.iter().map(PathBuf::from).collect();
+            let mut paths: Vec<PathBuf> = state.staged_files.iter().map(PathBuf::from).collect();
+            paths.push(dir_path.join(STAGING_MANIFEST_NAME));
             remove_owned_files(dir_path, &paths);
         }
 
@@ -928,6 +965,13 @@ pub(crate) fn remove_owned_files(staging_dir: &Path, files: &[PathBuf]) {
         }
     }
     let _ = fs::remove_dir(staging_dir);
+    // Also remove the parent `<root>/ramboot` directory if it is now completely empty.
+    if staging_dir.file_name().is_some()
+        && let Some(parent) = staging_dir.parent()
+        && parent.file_name().is_some_and(|n| n == RAMBOOT_DIR_NAME)
+    {
+        let _ = fs::remove_dir(parent);
+    }
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -1319,6 +1363,60 @@ mod tests {
         assert!(strategy.apply(&plan, &mut NoopProgress).is_err());
         assert!(mock.state.borrow().commands.is_empty());
         assert!(!stage_root.join("ramboot").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_rescue_writes_readme_and_portable_manifest_and_undo_cleans_parent() {
+        let base = std::env::temp_dir().join(format!("ramboot_guided_kr_{}", std::process::id()));
+        let src_dir = base.join("src");
+        let stage_root = base.join("stage");
+        let state_path = base.join("state/state.json");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&stage_root).unwrap();
+
+        let image = create_mock_arch_dir(&src_dir);
+        let target = StagingTarget {
+            input_path: stage_root.to_string_lossy().to_string(),
+            mount_root: stage_root.to_string_lossy().to_string(),
+            source: "/dev/nvme0n1p1".into(),
+            btrfs_subvol: None,
+            fstype: "vfat".into(),
+            uuid: Some("1234-ABCD".into()),
+            partuuid: None,
+            disk_path: Some("/dev/nvme0n1".into()),
+            part_number: Some(1),
+            available_bytes: 2 * 1024 * MIB,
+        };
+
+        let mock = MockEfiRunner::new(false);
+        let strategy = EfiBootNextStrategy::with_runner(mock, StateStore::new(&state_path));
+
+        let plan = strategy
+            .plan_with_target(
+                &sample_host(),
+                &PlanRequest {
+                    image,
+                    staging_target: Some(stage_root.clone()),
+                    keep_rescue: true,
+                    dry_run: false,
+                },
+                &target,
+            )
+            .unwrap();
+
+        let applied = strategy.apply(&plan, &mut NoopProgress).unwrap();
+        assert!(applied.keep_rescue);
+        let staging_dir = stage_root.join("ramboot/arch-live");
+        assert!(staging_dir.join(RESCUE_README_NAME).is_file());
+        assert!(staging_dir.join(STAGING_MANIFEST_NAME).is_file());
+        assert!(strategy.verify(&applied).unwrap().ok);
+
+        strategy.undo(&applied).unwrap();
+        assert!(!staging_dir.exists());
+        assert!(!stage_root.join("ramboot").exists());
+        assert!(stage_root.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

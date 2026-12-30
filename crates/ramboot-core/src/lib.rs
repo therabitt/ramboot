@@ -1,3 +1,4 @@
+pub mod cleanup;
 pub mod error;
 pub mod guided;
 pub mod host;
@@ -8,11 +9,17 @@ pub mod sha256;
 pub mod state;
 pub mod strategy;
 
+pub use cleanup::{
+    CleanupDiscovery, DiscoveredManifest, OrphanEfiEntry, cleanup_manifest,
+    cleanup_manifest_with_runner, delete_orphan_efi_entry, discover_cleanup,
+    discover_cleanup_with_runner, discover_staged_manifests, parse_ramboot_efi_entries,
+};
 pub use error::{RambootError, Result};
 pub use guided::{
-    CommandOutput, CommandRunner, EfiBootNextStrategy, SystemRunner, build_efi_cmdline,
-    efibootmgr_create_args, parse_boot_entries, parse_bootnext, parse_created_bootnum,
-    slug_for_distro, validate_safe_relative_path,
+    CommandOutput, CommandRunner, EfiBootNextStrategy, RAMBOOT_DIR_NAME, RESCUE_README_NAME,
+    STAGING_MANIFEST_NAME, SystemRunner, build_efi_cmdline, efibootmgr_create_args,
+    parse_boot_entries, parse_bootnext, parse_created_bootnum, slug_for_distro,
+    validate_safe_relative_path,
 };
 pub use host::{
     BatteryInfo, FirmwareMode, HostAdapter, HostSnapshot, LinuxHost, LockdownMode, MemoryInfo,

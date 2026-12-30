@@ -1,4 +1,6 @@
-use std::io::{self, Write};
+mod tui;
+
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -6,6 +8,7 @@ use ramboot_core::{
     BootMode, BootStrategy, CheckFinding, CheckSeverity, DEFAULT_KEXEC_WORKDIR, DEFAULT_STATE_PATH,
     EfiBootNextStrategy, ExecutionPlan, HostAdapter, ImageInspector, IsoInspector, KexecStrategy,
     LinuxHost, ModeReadiness, PlanRequest, PreflightChecker, ProgressSink, StateStore,
+    SystemRunner, cleanup_manifest, delete_orphan_efi_entry, discover_cleanup,
 };
 
 struct CliProgress;
@@ -28,7 +31,14 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
+    if args.is_empty() {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            return tui::run_tui(make_state_store(None));
+        }
+        print_help();
+        return Ok(());
+    }
+    if matches!(args[0].as_str(), "help" | "-h" | "--help") {
         print_help();
         return Ok(());
     }
@@ -147,6 +157,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let state_store = make_state_store(opts.value("--state"));
             cmd_undo(state_store, opts.has("--yes"), opts.has("--json"))
+        }
+        "cleanup" => {
+            let opts = parse_args(rest, &["--json", "--yes", "--force", "--state"])?;
+            if !opts.positionals.is_empty() {
+                return Err(format!("unexpected argument `{}` for `cleanup`", opts.positionals[0]).into());
+            }
+            let state_store = make_state_store(opts.value("--state"));
+            cmd_cleanup(
+                state_store,
+                opts.has("--force"),
+                opts.has("--yes"),
+                opts.has("--json"),
+            )
+        }
+        "tui" => {
+            let opts = parse_args(rest, &["--state"])?;
+            if !opts.positionals.is_empty() {
+                return Err(format!("unexpected argument `{}` for `tui`", opts.positionals[0]).into());
+            }
+            let state_store = make_state_store(opts.value("--state"));
+            tui::run_tui(state_store)
         }
         other => Err(format!("unknown command `{other}` (run `ramboot help` for usage)").into()),
     }
@@ -649,6 +680,91 @@ fn cmd_undo(state_store: StateStore, yes: bool, json: bool) -> Result<(), Box<dy
     Ok(())
 }
 
+fn cmd_cleanup(
+    state_store: StateStore,
+    force: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = LinuxHost::new().snapshot()?;
+    let discovery = discover_cleanup(&host, &state_store);
+
+    let nothing_found = discovery.active_manifest.is_none()
+        && discovery.staged_manifests.is_empty()
+        && discovery.orphan_efi_entries.is_empty();
+
+    if nothing_found {
+        if json {
+            println!("{}", serde_json::json!({ "cleaned": false, "reason": "nothing to clean up" }));
+        } else {
+            println!("No active state, staged ESP manifests, or orphan ramboot EFI entries found.");
+        }
+        return Ok(());
+    }
+
+    if !yes {
+        if json {
+            return Err("refusing interactive confirmation with `--json`; pass `--yes`".into());
+        }
+        println!("Cleanup plan:\n");
+        if let Some(active) = &discovery.active_manifest {
+            println!(
+                "  - Active manifest `{}` ({}{})",
+                active.manifest_path,
+                active.state.mode.label(),
+                if active.state.keep_rescue { ", rescue-marked" } else { "" }
+            );
+        }
+        for m in &discovery.staged_manifests {
+            println!(
+                "  - Discovered staged manifest `{}` ({}{})",
+                m.manifest_path,
+                m.state.mode.label(),
+                if m.state.keep_rescue { ", rescue-marked" } else { "" }
+            );
+        }
+        for e in &discovery.orphan_efi_entries {
+            println!("  - Orphan UEFI entry Boot{} ({})", e.boot_num, e.label);
+        }
+        if !confirm_action("\nType 'yes' to remove these ramboot resources")? {
+            println!("Aborted — nothing was modified.");
+            return Ok(());
+        }
+    }
+
+    let mut cleaned_manifests = 0usize;
+    let mut cleaned_orphans = 0usize;
+
+    if let Some(active) = &discovery.active_manifest {
+        cleanup_manifest(&active.state, state_store.clone(), force)?;
+        cleaned_manifests += 1;
+    }
+    for m in &discovery.staged_manifests {
+        cleanup_manifest(&m.state, state_store.clone(), force)?;
+        cleaned_manifests += 1;
+    }
+    for e in &discovery.orphan_efi_entries {
+        delete_orphan_efi_entry(e, &SystemRunner)?;
+        cleaned_orphans += 1;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "cleaned": true,
+                "manifests_removed": cleaned_manifests,
+                "orphan_efi_entries_removed": cleaned_orphans,
+            })
+        );
+    } else {
+        println!(
+            "Cleanup complete — removed {cleaned_manifests} manifest(s) and {cleaned_orphans} orphan EFI entry(ies)."
+        );
+    }
+    Ok(())
+}
+
 fn print_plan(plan: &ExecutionPlan) {
     println!(
         "ramboot plan ({}{})\n",
@@ -772,23 +888,26 @@ fn gib(bytes: u64) -> f64 {
 
 fn print_help() {
     println!(
-        "ramboot {} — USB-less OS installer toolkit (M3 Guided + kexec)\n\
+        "ramboot {} — USB-less OS installer toolkit (V1)\n\
          \n\
          USAGE:\n\
+           ramboot                                   (launches interactive TUI in a TTY)\n\
+           ramboot tui [--state <path>]\n\
            ramboot doctor [--json]\n\
            ramboot inspect <iso-or-dir> [--verbose] [--json]\n\
            ramboot plan <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--keep-rescue] [--state <path>] [--json]\n\
            ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]\n\
            ramboot status [--verify] [--state <path>] [--json]\n\
            ramboot undo [--yes] [--state <path>] [--json]\n\
+           ramboot cleanup [--force] [--yes] [--state <path>] [--json]\n\
            ramboot help\n\
            ramboot --version\n\
          \n\
          NOTES:\n\
            - Guided mode uses `efibootmgr --create-only` + one-shot `BootNext` (never edits BootOrder).\n\
            - kexec mode extracts only kernel + initrd into `{DEFAULT_KEXEC_WORKDIR}/ramboot/<slug>` and runs `kexec -l` (never reboots automatically).\n\
-           - Always preview first with `ramboot plan` or `ramboot prepare --dry-run`.\n\
-           - The interactive `ratatui` TUI wizard and rescue/cleanup helpers follow in M4.",
+           - `cleanup` discovers portable manifests on FAT32/ESP and orphan `ramboot (` EFI entries after a clean OS install.\n\
+           - Always preview first with `ramboot plan` or `ramboot prepare --dry-run`.",
         env!("CARGO_PKG_VERSION")
     );
 }
