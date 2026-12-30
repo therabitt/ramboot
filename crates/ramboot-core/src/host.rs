@@ -49,11 +49,34 @@ pub struct MountInfo {
 pub struct PartitionInfo {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub pkname: Option<String>,
+    #[serde(default)]
+    pub part_number: Option<u32>,
     pub size_bytes: u64,
     pub fstype: Option<String>,
     pub label: Option<String>,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub partuuid: Option<String>,
     pub mount_point: Option<String>,
+    #[serde(default)]
+    pub mount_points: Vec<String>,
     pub parttype: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagingTarget {
+    pub input_path: String,
+    pub mount_root: String,
+    pub source: String,
+    pub fstype: String,
+    pub uuid: Option<String>,
+    pub partuuid: Option<String>,
+    pub disk_path: Option<String>,
+    pub part_number: Option<u32>,
+    pub available_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +257,7 @@ impl LinuxHost {
                 "-J",
                 "-b",
                 "-o",
-                "NAME,PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT,PARTTYPE,TYPE",
+                "NAME,PATH,PKNAME,PARTN,SIZE,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,PARTTYPE,TYPE",
             ])
             .output();
         let Ok(output) = output else {
@@ -342,10 +365,21 @@ struct LsblkOutput {
 struct LsblkNode {
     name: String,
     path: Option<String>,
+    #[serde(default)]
+    pkname: Option<String>,
+    #[serde(default)]
+    partn: Option<u32>,
     size: Option<u64>,
     fstype: Option<String>,
     label: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    partuuid: Option<String>,
+    #[serde(default)]
     mountpoint: Option<String>,
+    #[serde(default)]
+    mountpoints: Vec<Option<String>>,
     parttype: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -353,23 +387,55 @@ struct LsblkNode {
     children: Vec<LsblkNode>,
 }
 
-fn collect_partitions(node: LsblkNode, out: &mut Vec<PartitionInfo>) {
+fn normalize_mountpoints(
+    single: Option<String>,
+    multi: Vec<Option<String>>,
+) -> (Option<String>, Vec<String>) {
+    let mut mounts = Vec::new();
+    for candidate in multi.into_iter().flatten().chain(single) {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !mounts.iter().any(|m| m == trimmed) {
+            mounts.push(trimmed.to_string());
+        }
+    }
+    // Ensure `/` is preferred as the primary mount point for Btrfs subvolumes.
+    if let Some(root_idx) = mounts.iter().position(|m| m == "/")
+        && root_idx > 0
+    {
+        let root = mounts.remove(root_idx);
+        mounts.insert(0, root);
+    }
+    let primary = mounts.first().cloned();
+    (primary, mounts)
+}
+
+fn collect_partitions(node: LsblkNode, parent_name: Option<&str>, out: &mut Vec<PartitionInfo>) {
+    let current_name = node.name.clone();
     if node.kind.as_deref() == Some("part") {
         let path = node
             .path
             .unwrap_or_else(|| format!("/dev/{}", node.name));
+        let pkname = node
+            .pkname
+            .or_else(|| parent_name.map(|s| s.to_string()));
+        let (mount_point, mount_points) = normalize_mountpoints(node.mountpoint, node.mountpoints);
         out.push(PartitionInfo {
             name: node.name,
             path,
+            pkname,
+            part_number: node.partn,
             size_bytes: node.size.unwrap_or(0),
             fstype: node.fstype,
             label: node.label,
-            mount_point: node.mountpoint,
+            uuid: node.uuid,
+            partuuid: node.partuuid,
+            mount_point,
+            mount_points,
             parttype: node.parttype,
         });
     }
     for child in node.children {
-        collect_partitions(child, out);
+        collect_partitions(child, Some(&current_name), out);
     }
 }
 
@@ -378,9 +444,174 @@ pub fn parse_lsblk_json(text: &str) -> Result<Vec<PartitionInfo>> {
         .map_err(|e| RambootError::ParseError(format!("lsblk JSON parse error: {e}")))?;
     let mut parts = Vec::new();
     for dev in parsed.blockdevices {
-        collect_partitions(dev, &mut parts);
+        collect_partitions(dev, None, &mut parts);
     }
     Ok(parts)
+}
+
+#[derive(Deserialize)]
+struct FindmntOutput {
+    filesystems: Vec<FindmntEntry>,
+}
+
+#[derive(Deserialize)]
+struct FindmntEntry {
+    target: String,
+    source: String,
+    fstype: String,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    partuuid: Option<String>,
+}
+
+pub fn parse_findmnt_json(text: &str) -> Result<Option<(String, String, String, Option<String>, Option<String>)>> {
+    let parsed: FindmntOutput = serde_json::from_str(text)
+        .map_err(|e| RambootError::ParseError(format!("findmnt JSON parse error: {e}")))?;
+    let Some(fs) = parsed.filesystems.into_iter().next() else {
+        return Ok(None);
+    };
+    // Strip optional Btrfs subvolume suffix like `/dev/nvme0n1p3[/@]`.
+    let source = fs
+        .source
+        .split('[')
+        .next()
+        .unwrap_or(&fs.source)
+        .to_string();
+    Ok(Some((fs.target, source, fs.fstype, fs.uuid, fs.partuuid)))
+}
+
+pub fn parse_partition_device(
+    source_path: &str,
+    pkname: Option<&str>,
+    partn: Option<u32>,
+) -> Option<(String, u32)> {
+    if let (Some(parent), Some(num)) = (pkname, partn) {
+        let disk = if parent.starts_with('/') {
+            parent.to_string()
+        } else {
+            format!("/dev/{parent}")
+        };
+        return Some((disk, num));
+    }
+
+    let trimmed = source_path.trim();
+    if !trimmed.starts_with("/dev/") {
+        return None;
+    }
+
+    let digit_start = trimmed.rfind(|c: char| !c.is_ascii_digit()).map(|i| i + 1)?;
+    if digit_start == 0 || digit_start >= trimmed.len() {
+        return None;
+    }
+    let part_num = trimmed[digit_start..].parse::<u32>().ok()?;
+    let prefix = &trimmed[..digit_start];
+
+    // Handle nvme0n1p1, mmcblk0p1, loop0p1 (strip `p`) vs sda1, vda1.
+    let disk = if let Some(stripped) = prefix.strip_suffix('p')
+        && stripped.ends_with(|c: char| c.is_ascii_digit())
+    {
+        stripped.to_string()
+    } else if let Some(parent) = pkname {
+        if parent.starts_with('/') {
+            parent.to_string()
+        } else {
+            format!("/dev/{parent}")
+        }
+    } else {
+        prefix.to_string()
+    };
+
+    Some((disk, part_num))
+}
+
+pub fn is_fat_filesystem(fstype: &str) -> bool {
+    matches!(
+        fstype.trim().to_ascii_lowercase().as_str(),
+        "vfat" | "fat" | "fat16" | "fat32" | "msdos"
+    )
+}
+
+pub fn parse_df_available_bytes(output: &str) -> Result<u64> {
+    let line = output
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RambootError::ParseError("missing size row in `df` output".into()))?;
+    line.parse::<u64>()
+        .map_err(|e| RambootError::ParseError(format!("invalid `df` available bytes `{line}`: {e}")))
+}
+
+pub fn available_space_bytes(path: &Path) -> Result<u64> {
+    let output = Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(path)
+        .output()
+        .map_err(|e| RambootError::CommandFailed {
+            command: format!("df -B1 --output=avail {}", path.display()),
+            message: e.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(RambootError::CommandFailed {
+            command: format!("df -B1 --output=avail {}", path.display()),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    parse_df_available_bytes(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<StagingTarget> {
+    if !path.exists() {
+        return Err(RambootError::NotFound(path.to_path_buf()));
+    }
+    let canonical = fs::canonicalize(path)?;
+    let output = Command::new("findmnt")
+        .args(["-n", "-J", "-o", "TARGET,SOURCE,FSTYPE,UUID,PARTUUID", "--target"])
+        .arg(&canonical)
+        .output()
+        .map_err(|_| RambootError::MissingTool {
+            tool: "findmnt",
+            hint: "install `util-linux` to resolve staging partition metadata",
+        })?;
+    if !output.status.success() {
+        return Err(RambootError::CommandFailed {
+            command: format!("findmnt --target {}", canonical.display()),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let (mount_root, source, fstype, uuid, partuuid) =
+        parse_findmnt_json(&String::from_utf8_lossy(&output.stdout))?.ok_or_else(|| {
+            RambootError::ParseError(format!(
+                "could not resolve mount point for `{}`",
+                canonical.display()
+            ))
+        })?;
+
+    let part_info = host.partitions.iter().find(|p| p.path == source);
+    let uuid = uuid.or_else(|| part_info.and_then(|p| p.uuid.clone()));
+    let partuuid = partuuid.or_else(|| part_info.and_then(|p| p.partuuid.clone()));
+    let (disk_path, part_number) = parse_partition_device(
+        &source,
+        part_info.and_then(|p| p.pkname.as_deref()),
+        part_info.and_then(|p| p.part_number),
+    )
+    .map(|(d, n)| (Some(d), Some(n)))
+    .unwrap_or((None, None));
+
+    let available_bytes = available_space_bytes(&canonical)?;
+
+    Ok(StagingTarget {
+        input_path: canonical.to_string_lossy().to_string(),
+        mount_root,
+        source,
+        fstype,
+        uuid,
+        partuuid,
+        disk_path,
+        part_number,
+        available_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -437,5 +668,81 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].fstype.as_deref(), Some("vfat"));
         assert_eq!(parts[1].mount_point.as_deref(), Some("/"));
+        assert_eq!(parts[1].pkname.as_deref(), Some("nvme0n1"));
+    }
+
+    #[test]
+    fn prefers_root_mount_for_btrfs_mountpoints() {
+        let sample = r#"{
+            "blockdevices": [{
+                "name": "nvme0n1",
+                "size": 512110190592,
+                "type": "disk",
+                "children": [
+                    {
+                        "name": "nvme0n1p3",
+                        "path": "/dev/nvme0n1p3",
+                        "pkname": "nvme0n1",
+                        "partn": 3,
+                        "size": 473453035520,
+                        "fstype": "btrfs",
+                        "uuid": "1111-2222",
+                        "mountpoints": ["/var/log", "/home", "/", null],
+                        "type": "part"
+                    }
+                ]
+            }]
+        }"#;
+        let parts = parse_lsblk_json(sample).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].mount_point.as_deref(), Some("/"));
+        assert_eq!(parts[0].mount_points, vec!["/", "/var/log", "/home"]);
+        assert_eq!(parts[0].part_number, Some(3));
+        assert_eq!(parts[0].uuid.as_deref(), Some("1111-2222"));
+    }
+
+    #[test]
+    fn parses_partition_devices_correctly() {
+        assert_eq!(
+            parse_partition_device("/dev/nvme0n1p1", None, None),
+            Some(("/dev/nvme0n1".into(), 1))
+        );
+        assert_eq!(
+            parse_partition_device("/dev/mmcblk0p2", None, None),
+            Some(("/dev/mmcblk0".into(), 2))
+        );
+        assert_eq!(
+            parse_partition_device("/dev/sda3", None, None),
+            Some(("/dev/sda".into(), 3))
+        );
+        assert_eq!(
+            parse_partition_device("/dev/vda1", Some("vda"), Some(1)),
+            Some(("/dev/vda".into(), 1))
+        );
+    }
+
+    #[test]
+    fn parses_findmnt_json_and_strips_btrfs_subvol() {
+        let sample = r#"{
+            "filesystems": [{
+                "target": "/",
+                "source": "/dev/nvme0n1p3[/@]",
+                "fstype": "btrfs",
+                "uuid": "abcd-1234",
+                "partuuid": "efgh-5678"
+            }]
+        }"#;
+        let (target, source, fstype, uuid, partuuid) = parse_findmnt_json(sample).unwrap().unwrap();
+        assert_eq!(target, "/");
+        assert_eq!(source, "/dev/nvme0n1p3");
+        assert_eq!(fstype, "btrfs");
+        assert_eq!(uuid.as_deref(), Some("abcd-1234"));
+        assert_eq!(partuuid.as_deref(), Some("efgh-5678"));
+    }
+
+    #[test]
+    fn parses_df_available_bytes_output() {
+        let sample = "   Avail\n4123456789\n";
+        assert_eq!(parse_df_available_bytes(sample).unwrap(), 4_123_456_789);
     }
 }

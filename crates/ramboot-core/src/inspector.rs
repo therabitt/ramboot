@@ -45,19 +45,37 @@ pub struct IsoEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadFile {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageDescriptor {
     pub source_path: String,
     pub image_size_bytes: u64,
     pub distro: DistroFamily,
     pub kernel_path: String,
+    #[serde(default)]
+    pub kernel_size_bytes: u64,
     pub initrd_path: String,
+    #[serde(default)]
+    pub initrd_size_bytes: u64,
     pub rootfs_path: String,
     pub rootfs_size_bytes: u64,
+    #[serde(default)]
+    pub payload_files: Vec<PayloadFile>,
+    #[serde(default)]
+    pub total_staged_bytes: u64,
     pub ram_boot_param: String,
     pub recommended_cmdline: String,
     pub min_ram_bytes: u64,
     pub recommended_ram_bytes: u64,
     pub exceeds_fat32_limit: bool,
+    #[serde(default)]
+    pub raw_iso_exceeds_fat32: bool,
+    #[serde(default)]
+    pub any_component_exceeds_fat32: bool,
     pub entry_count: usize,
 }
 
@@ -222,87 +240,175 @@ pub fn describe_entries(
             .copied()
     };
 
-    let detected = if let Some(rootfs) = find_matching(&|p| p.ends_with("/airootfs.sfs")) {
-        let kernel = find_matching(&|p| p.starts_with("arch/boot/") && p.contains("vmlinuz"))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "arch/boot/x86_64/vmlinuz-linux".to_string());
-        let initrd =
-            find_matching(&|p| p.starts_with("arch/boot/") && p.contains("initramfs-linux.img"))
-                .map(|e| e.path.clone())
-                .unwrap_or_else(|| "arch/boot/x86_64/initramfs-linux.img".to_string());
-        Some((
-            DistroFamily::Arch,
-            kernel,
-            initrd,
-            rootfs.path.clone(),
-            rootfs.size_bytes,
-            "copytoram",
-        ))
-    } else if let Some(rootfs) = find_matching(&|p| {
-        p.starts_with("casper/") && (p.ends_with(".squashfs") || p.ends_with(".squashfs.gpg"))
-    }) {
-        let kernel = find_matching(&|p| p.starts_with("casper/vmlinuz"))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "casper/vmlinuz".to_string());
-        let initrd = find_matching(&|p| p.starts_with("casper/initrd"))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "casper/initrd".to_string());
-        Some((
-            DistroFamily::Ubuntu,
-            kernel,
-            initrd,
-            rootfs.path.clone(),
-            rootfs.size_bytes,
-            "boot=casper toram",
-        ))
-    } else if let Some(rootfs) = find_exact("live/filesystem.squashfs")
-        .or_else(|| find_matching(&|p| p.starts_with("live/") && p.ends_with(".squashfs")))
-    {
-        let kernel = find_matching(&|p| p.starts_with("live/vmlinuz"))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "live/vmlinuz".to_string());
-        let initrd = find_matching(&|p| p.starts_with("live/initrd"))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "live/initrd.img".to_string());
-        Some((
-            DistroFamily::Debian,
-            kernel,
-            initrd,
-            rootfs.path.clone(),
-            rootfs.size_bytes,
-            "boot=live components toram",
-        ))
-    } else if let Some(rootfs) =
-        find_exact("LiveOS/squashfs.img").or_else(|| find_matching(&|p| p.ends_with("squashfs.img")))
-    {
-        let kernel = find_exact("images/pxeboot/vmlinuz")
-            .or_else(|| find_matching(&|p| p.ends_with("/vmlinuz")))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "images/pxeboot/vmlinuz".to_string());
-        let initrd = find_exact("images/pxeboot/initrd.img")
-            .or_else(|| find_matching(&|p| p.ends_with("/initrd.img")))
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| "images/pxeboot/initrd.img".to_string());
-        Some((
-            DistroFamily::Fedora,
-            kernel,
-            initrd,
-            rootfs.path.clone(),
-            rootfs.size_bytes,
-            "rd.live.ram=1",
-        ))
-    } else {
-        None
+    let collect_payloads = |pred: &dyn Fn(&str) -> bool| -> Vec<PayloadFile> {
+        let mut matched: Vec<PayloadFile> = files
+            .iter()
+            .filter(|e| pred(&e.path.to_ascii_lowercase()))
+            .map(|e| PayloadFile {
+                path: e.path.clone(),
+                size_bytes: e.size_bytes,
+            })
+            .collect();
+        matched.sort_by(|a, b| a.path.cmp(&b.path));
+        matched
     };
 
-    let (distro, kernel_path, initrd_path, rootfs_path, rootfs_size_bytes, recommended_cmdline) =
-        detected.ok_or_else(|| {
-            RambootError::UnsupportedImage(format!(
-                "could not match Arch, Debian, Ubuntu, or Fedora layout in `{source_path}`"
-            ))
-        })?;
+    let pick_primary_payload = |payloads: &[PayloadFile], preferred_suffixes: &[&str]| -> String {
+        for suffix in preferred_suffixes {
+            if let Some(hit) = payloads
+                .iter()
+                .find(|p| p.path.to_ascii_lowercase().ends_with(suffix))
+            {
+                return hit.path.clone();
+            }
+        }
+        payloads
+            .iter()
+            .max_by_key(|p| p.size_bytes)
+            .map(|p| p.path.clone())
+            .unwrap_or_default()
+    };
 
-    // Rough RAM sizing: rootfs in tmpfs + live userspace & installer headroom.
+    let detected = {
+        let arch_payloads = collect_payloads(&|p| p.ends_with("/airootfs.sfs"));
+        let ubuntu_payloads =
+            collect_payloads(&|p| p.starts_with("casper/") && p.ends_with(".squashfs"));
+        let debian_payloads =
+            collect_payloads(&|p| p.starts_with("live/") && p.ends_with(".squashfs"));
+        let fedora_payloads = collect_payloads(&|p| {
+            p.eq_ignore_ascii_case("liveos/squashfs.img") || p.ends_with("/squashfs.img")
+        });
+
+        if !arch_payloads.is_empty() {
+            let kernel_entry = find_matching(&|p| {
+                p.starts_with("arch/boot/")
+                    && p.contains("vmlinuz")
+                    && !p.ends_with(".sig")
+                    && !p.ends_with(".asc")
+            });
+            let initrd_entry = find_matching(&|p| {
+                p.starts_with("arch/boot/")
+                    && p.contains("initramfs-linux.img")
+                    && !p.ends_with(".sig")
+            });
+            let primary = pick_primary_payload(&arch_payloads, &["/airootfs.sfs"]);
+            Some((
+                DistroFamily::Arch,
+                kernel_entry,
+                "arch/boot/x86_64/vmlinuz-linux",
+                initrd_entry,
+                "arch/boot/x86_64/initramfs-linux.img",
+                primary,
+                arch_payloads,
+                "copytoram",
+            ))
+        } else if !ubuntu_payloads.is_empty() {
+            let kernel_entry = find_exact("casper/vmlinuz").or_else(|| {
+                find_matching(&|p| {
+                    p.starts_with("casper/vmlinuz")
+                        && !p.ends_with(".sig")
+                        && !p.ends_with(".asc")
+                })
+            });
+            let initrd_entry = find_exact("casper/initrd").or_else(|| {
+                find_matching(&|p| {
+                    p.starts_with("casper/initrd")
+                        && !p.ends_with(".sig")
+                        && !p.ends_with(".asc")
+                })
+            });
+            let primary = pick_primary_payload(
+                &ubuntu_payloads,
+                &["casper/filesystem.squashfs", "casper/minimal.squashfs"],
+            );
+            Some((
+                DistroFamily::Ubuntu,
+                kernel_entry,
+                "casper/vmlinuz",
+                initrd_entry,
+                "casper/initrd",
+                primary,
+                ubuntu_payloads,
+                "boot=casper toram",
+            ))
+        } else if !debian_payloads.is_empty() {
+            let kernel_entry = find_matching(&|p| {
+                p.starts_with("live/vmlinuz") && !p.ends_with(".sig") && !p.ends_with(".asc")
+            });
+            let initrd_entry = find_matching(&|p| {
+                p.starts_with("live/initrd") && !p.ends_with(".sig") && !p.ends_with(".asc")
+            });
+            let primary = pick_primary_payload(&debian_payloads, &["live/filesystem.squashfs"]);
+            Some((
+                DistroFamily::Debian,
+                kernel_entry,
+                "live/vmlinuz",
+                initrd_entry,
+                "live/initrd.img",
+                primary,
+                debian_payloads,
+                "boot=live components toram",
+            ))
+        } else if !fedora_payloads.is_empty() {
+            let kernel_entry = find_exact("images/pxeboot/vmlinuz")
+                .or_else(|| find_matching(&|p| p.ends_with("/vmlinuz") && !p.ends_with(".sig")));
+            let initrd_entry = find_exact("images/pxeboot/initrd.img")
+                .or_else(|| find_matching(&|p| p.ends_with("/initrd.img") && !p.ends_with(".sig")));
+            let primary = pick_primary_payload(&fedora_payloads, &["liveos/squashfs.img"]);
+            Some((
+                DistroFamily::Fedora,
+                kernel_entry,
+                "images/pxeboot/vmlinuz",
+                initrd_entry,
+                "images/pxeboot/initrd.img",
+                primary,
+                fedora_payloads,
+                "rd.live.ram=1",
+            ))
+        } else {
+            None
+        }
+    };
+
+    let (
+        distro,
+        kernel_entry,
+        default_kernel,
+        initrd_entry,
+        default_initrd,
+        rootfs_path,
+        payload_files,
+        recommended_cmdline,
+    ) = detected.ok_or_else(|| {
+        RambootError::UnsupportedImage(format!(
+            "could not match Arch, Debian, Ubuntu, or Fedora layout in `{source_path}`"
+        ))
+    })?;
+
+    let kernel_path = kernel_entry
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| default_kernel.to_string());
+    let kernel_size_bytes = kernel_entry.map(|e| e.size_bytes).unwrap_or(0);
+    let initrd_path = initrd_entry
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| default_initrd.to_string());
+    let initrd_size_bytes = initrd_entry.map(|e| e.size_bytes).unwrap_or(0);
+
+    let rootfs_size_bytes = payload_files
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.size_bytes));
+    let total_staged_bytes = kernel_size_bytes
+        .saturating_add(initrd_size_bytes)
+        .saturating_add(rootfs_size_bytes);
+
+    let max_component_bytes = payload_files
+        .iter()
+        .map(|p| p.size_bytes)
+        .chain([kernel_size_bytes, initrd_size_bytes])
+        .max()
+        .unwrap_or(0);
+
+    // Rough RAM sizing: ALL layered rootfs payloads in tmpfs + live userspace & installer headroom.
     let base_rootfs = if rootfs_size_bytes > 0 {
         rootfs_size_bytes
     } else {
@@ -310,22 +416,29 @@ pub fn describe_entries(
     };
     let min_ram_bytes = base_rootfs.saturating_add(512 * MIB);
     let recommended_ram_bytes = base_rootfs.saturating_mul(2).max(2 * GIB);
-    let exceeds_fat32_limit =
-        image_size_bytes > FAT32_MAX_FILE_BYTES || rootfs_size_bytes > FAT32_MAX_FILE_BYTES;
+    let raw_iso_exceeds_fat32 = image_size_bytes > FAT32_MAX_FILE_BYTES;
+    let any_component_exceeds_fat32 = max_component_bytes > FAT32_MAX_FILE_BYTES;
+    let exceeds_fat32_limit = raw_iso_exceeds_fat32 || any_component_exceeds_fat32;
 
     Ok(ImageDescriptor {
         source_path,
         image_size_bytes,
         distro,
         kernel_path,
+        kernel_size_bytes,
         initrd_path,
+        initrd_size_bytes,
         rootfs_path,
         rootfs_size_bytes,
+        payload_files,
+        total_staged_bytes,
         ram_boot_param: distro.ram_boot_param().to_string(),
         recommended_cmdline: recommended_cmdline.to_string(),
         min_ram_bytes,
         recommended_ram_bytes,
         exceeds_fat32_limit,
+        raw_iso_exceeds_fat32,
+        any_component_exceeds_fat32,
         entry_count: entries.len(),
     })
 }
@@ -421,6 +534,51 @@ dr-xr-xr-x  2 0 0         0 Dec 01 12:00 arch/boot/x86_64
         let desc = describe_entries("fedora.iso".into(), 2_200_000_000, &entries).unwrap();
         assert_eq!(desc.distro, DistroFamily::Fedora);
         assert_eq!(desc.ram_boot_param, "rd.live.ram=1");
+    }
+
+    #[test]
+    fn detects_ubuntu_layered_squashfs_and_ignores_gpg() {
+        let entries = vec![
+            IsoEntry {
+                path: "casper/vmlinuz".into(),
+                size_bytes: 15_000_000,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "casper/initrd".into(),
+                size_bytes: 70_000_000,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "casper/minimal.squashfs".into(),
+                size_bytes: 2 * GIB,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "casper/minimal.squashfs.gpg".into(),
+                size_bytes: 833,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "casper/minimal.standard.squashfs".into(),
+                size_bytes: GIB,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "casper/minimal.standard.live.squashfs".into(),
+                size_bytes: 512 * MIB,
+                is_dir: false,
+            },
+        ];
+        let desc = describe_entries("ubuntu-25.10.iso".into(), 5 * GIB + 300 * MIB, &entries).unwrap();
+        assert_eq!(desc.distro, DistroFamily::Ubuntu);
+        assert_eq!(desc.rootfs_path, "casper/minimal.squashfs");
+        assert_eq!(desc.payload_files.len(), 3);
+        assert_eq!(desc.rootfs_size_bytes, 3 * GIB + 512 * MIB);
+        assert_eq!(desc.total_staged_bytes, 85_000_000 + 3 * GIB + 512 * MIB);
+        assert!(desc.raw_iso_exceeds_fat32);
+        assert!(!desc.any_component_exceeds_fat32);
+        assert!(desc.exceeds_fat32_limit);
     }
 
     #[test]

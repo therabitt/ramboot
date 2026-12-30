@@ -272,13 +272,25 @@ impl PreflightChecker {
         ram_check(&mut guided_findings);
         ram_check(&mut kexec_findings);
 
-        if image.exceeds_fat32_limit {
+        if image.any_component_exceeds_fat32 {
             guided_findings.push(CheckFinding {
-                code: "fs.fat32_limit".into(),
+                code: "fs.fat32_component_limit".into(),
                 severity: CheckSeverity::Warning,
-                message: "Image exceeds the 4 GiB FAT32 single-file limit.".into(),
+                message: "A single boot/payload file exceeds the 4 GiB FAT32 single-file limit."
+                    .into(),
                 hint: Some(
-                    "Extract kernel/initrd/squashfs components instead of copying the raw ISO onto FAT32."
+                    "FAT32 component staging cannot hold a file > 4 GiB; use a non-FAT32 staging path, kexec mode, or split payload."
+                        .into(),
+                ),
+            });
+        } else if image.raw_iso_exceeds_fat32 {
+            guided_findings.push(CheckFinding {
+                code: "fs.fat32_iso_limit".into(),
+                severity: CheckSeverity::Warning,
+                message: "Raw ISO exceeds the 4 GiB FAT32 limit, but individual extracted components fit on FAT32."
+                    .into(),
+                hint: Some(
+                    "Guided mode extracts kernel, initrd, and payload layers instead of copying the raw ISO."
                         .into(),
                 ),
             });
@@ -388,14 +400,20 @@ mod tests {
             image_size_bytes: 5 * 1024 * 1024 * 1024,
             distro: DistroFamily::Ubuntu,
             kernel_path: "casper/vmlinuz".into(),
+            kernel_size_bytes: 15 * 1024 * 1024,
             initrd_path: "casper/initrd".into(),
+            initrd_size_bytes: 70 * 1024 * 1024,
             rootfs_path: "casper/filesystem.squashfs".into(),
             rootfs_size_bytes: 4 * 1024 * 1024 * 1024,
+            payload_files: Vec::new(),
+            total_staged_bytes: 4 * 1024 * 1024 * 1024 + 85 * 1024 * 1024,
             ram_boot_param: "toram".into(),
             recommended_cmdline: "boot=casper toram".into(),
             min_ram_bytes: 5 * 1024 * 1024 * 1024,
             recommended_ram_bytes: 8 * 1024 * 1024 * 1024,
             exceeds_fat32_limit: true,
+            raw_iso_exceeds_fat32: true,
+            any_component_exceeds_fat32: false,
             entry_count: 10,
         };
         let compat = checker.evaluate_image(&sample_host(true, LockdownMode::None, 4), img);

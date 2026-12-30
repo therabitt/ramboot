@@ -1,10 +1,20 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ramboot_core::{
-    CheckFinding, CheckSeverity, HostAdapter, ImageInspector, IsoInspector, LinuxHost,
-    ModeReadiness, PreflightChecker,
+    BootMode, BootStrategy, CheckFinding, CheckSeverity, DEFAULT_STATE_PATH, EfiBootNextStrategy,
+    ExecutionPlan, HostAdapter, ImageInspector, IsoInspector, LinuxHost, ModeReadiness,
+    PlanRequest, PreflightChecker, ProgressSink, StateStore,
 };
+
+struct CliProgress;
+
+impl ProgressSink for CliProgress {
+    fn on_step(&mut self, index: usize, total: usize, message: &str) {
+        eprintln!("[{index}/{total}] {message}");
+    }
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -28,20 +38,183 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let json = args.iter().any(|a| a == "--json");
     let command = args[0].as_str();
+    let rest = &args[1..];
 
     match command {
-        "doctor" => cmd_doctor(json),
+        "doctor" => {
+            let opts = parse_args(rest, &["--json"])?;
+            if !opts.positionals.is_empty() {
+                return Err(format!("unexpected argument `{}` for `doctor`", opts.positionals[0]).into());
+            }
+            cmd_doctor(opts.has("--json"))
+        }
         "inspect" => {
-            let path = args
-                .iter()
-                .skip(1)
-                .find(|a| !a.starts_with('-'))
-                .ok_or("missing path argument: usage `ramboot inspect <iso-or-dir> [--json]`")?;
-            cmd_inspect(PathBuf::from(path), json)
+            let opts = parse_args(rest, &["--json", "--verbose"])?;
+            if opts.positionals.len() != 1 {
+                return Err("usage: `ramboot inspect <iso-or-dir> [--verbose] [--json]`".into());
+            }
+            cmd_inspect(
+                PathBuf::from(&opts.positionals[0]),
+                opts.has("--verbose"),
+                opts.has("--json"),
+            )
+        }
+        "plan" => {
+            let opts = parse_args(rest, &["--json", "--keep-rescue", "--mode", "--staging", "--state"])?;
+            if opts.positionals.len() != 1 {
+                return Err("usage: `ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--state <path>] [--json]`".into());
+            }
+            let mode = parse_mode(opts.value("--mode").unwrap_or("guided"))?;
+            let staging = opts
+                .value("--staging")
+                .map(PathBuf::from)
+                .ok_or("missing required `--staging <path>` argument")?;
+            let state_store = make_state_store(opts.value("--state"));
+            cmd_plan(
+                PathBuf::from(&opts.positionals[0]),
+                mode,
+                staging,
+                opts.has("--keep-rescue"),
+                state_store,
+                opts.has("--json"),
+            )
+        }
+        "prepare" => {
+            let opts = parse_args(
+                rest,
+                &[
+                    "--json",
+                    "--keep-rescue",
+                    "--dry-run",
+                    "--yes",
+                    "--mode",
+                    "--staging",
+                    "--state",
+                ],
+            )?;
+            if opts.positionals.len() != 1 {
+                return Err("usage: `ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]`".into());
+            }
+            let mode = parse_mode(opts.value("--mode").unwrap_or("guided"))?;
+            let staging = opts
+                .value("--staging")
+                .map(PathBuf::from)
+                .ok_or("missing required `--staging <path>` argument")?;
+            let state_store = make_state_store(opts.value("--state"));
+            cmd_prepare(
+                PathBuf::from(&opts.positionals[0]),
+                mode,
+                staging,
+                opts.has("--keep-rescue"),
+                opts.has("--dry-run"),
+                opts.has("--yes"),
+                state_store,
+                opts.has("--json"),
+            )
+        }
+        "status" => {
+            let opts = parse_args(rest, &["--json", "--verify", "--state"])?;
+            if !opts.positionals.is_empty() {
+                return Err(format!("unexpected argument `{}` for `status`", opts.positionals[0]).into());
+            }
+            let state_store = make_state_store(opts.value("--state"));
+            cmd_status(state_store, opts.has("--verify"), opts.has("--json"))
+        }
+        "undo" => {
+            let opts = parse_args(rest, &["--json", "--yes", "--state"])?;
+            if !opts.positionals.is_empty() {
+                return Err(format!("unexpected argument `{}` for `undo`", opts.positionals[0]).into());
+            }
+            let state_store = make_state_store(opts.value("--state"));
+            cmd_undo(state_store, opts.has("--yes"), opts.has("--json"))
         }
         other => Err(format!("unknown command `{other}` (run `ramboot help` for usage)").into()),
+    }
+}
+
+struct ParsedArgs {
+    positionals: Vec<String>,
+    flags: Vec<String>,
+    values: Vec<(String, String)>,
+}
+
+impl ParsedArgs {
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_args(args: &[String], allowed: &[&str]) -> Result<ParsedArgs, Box<dyn std::error::Error>> {
+    let value_flags = ["--mode", "--staging", "--state"];
+    let mut out = ParsedArgs {
+        positionals: Vec::new(),
+        flags: Vec::new(),
+        values: Vec::new(),
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--" {
+            out.positionals.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if let Some((k, v)) = token.split_once('=')
+            && k.starts_with("--")
+        {
+            if !allowed.contains(&k) || !value_flags.contains(&k) {
+                return Err(format!("unknown flag `{k}` (run `ramboot help` for usage)").into());
+            }
+            out.values.push((k.to_string(), v.to_string()));
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            if !allowed.contains(&token.as_str()) {
+                return Err(format!("unknown flag `{token}` (run `ramboot help` for usage)").into());
+            }
+            if value_flags.contains(&token.as_str()) {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("flag `{token}` requires a value").into());
+                };
+                out.values.push((token.clone(), val.clone()));
+                i += 2;
+                continue;
+            }
+            out.flags.push(token.clone());
+            i += 1;
+            continue;
+        }
+        out.positionals.push(token.clone());
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+fn parse_mode(raw: &str) -> Result<BootMode, Box<dyn std::error::Error>> {
+    match raw.to_ascii_lowercase().as_str() {
+        "guided" => Ok(BootMode::Guided),
+        "kexec" => Err(
+            "mode `kexec` is planned for M3; currently supported mode is `--mode guided`".into(),
+        ),
+        other => Err(format!("unknown mode `{other}` (expected `guided` or `kexec`)").into()),
+    }
+}
+
+fn make_state_store(override_path: Option<&str>) -> StateStore {
+    match override_path {
+        Some(path) => StateStore::new(path),
+        None => StateStore::new(DEFAULT_STATE_PATH),
     }
 }
 
@@ -62,7 +235,10 @@ fn cmd_doctor(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         host.kernel_release.as_deref().unwrap_or("unknown")
     );
     println!("Firmware: {:?}", host.firmware);
-    println!("Security: Secure Boot {:?}, Lockdown {:?}", host.secure_boot, host.lockdown);
+    println!(
+        "Security: Secure Boot {:?}, Lockdown {:?}",
+        host.secure_boot, host.lockdown
+    );
     println!(
         "Memory:   {:.1} GiB total / {:.1} GiB available",
         gib(host.memory.total_bytes),
@@ -85,12 +261,17 @@ fn cmd_doctor(json: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("  (none detected)");
     } else {
         for p in &host.partitions {
+            let mount_display = match (&p.mount_point, p.mount_points.len()) {
+                (Some(primary), n) if n > 1 => format!("{primary} (+{} more)", n - 1),
+                (Some(primary), _) => primary.clone(),
+                (None, _) => String::new(),
+            };
             println!(
                 "  {:<16} {:>7.1} GiB  {:<8} {}",
                 p.path,
                 gib(p.size_bytes),
                 p.fstype.as_deref().unwrap_or("-"),
-                p.mount_point.as_deref().unwrap_or("")
+                mount_display
             );
         }
     }
@@ -112,7 +293,7 @@ fn cmd_doctor(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_inspect(path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_inspect(path: PathBuf, verbose: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let image = IsoInspector::new().inspect(&path)?;
     let host = LinuxHost::new().snapshot()?;
     let compat = PreflightChecker::new().evaluate_image(&host, image);
@@ -126,10 +307,54 @@ fn cmd_inspect(path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Erro
     println!("ramboot inspect (read-only)\n");
     println!("Source:         {}", img.source_path);
     println!("Distro:         {}", img.distro.display_name());
-    println!("Image size:     {:.2} GiB ({} entries)", gib(img.image_size_bytes), img.entry_count);
-    println!("Kernel:         {}", img.kernel_path);
-    println!("Initrd:         {}", img.initrd_path);
-    println!("Rootfs:         {} ({:.2} GiB)", img.rootfs_path, gib(img.rootfs_size_bytes));
+    println!(
+        "Image size:     {:.2} GiB ({} entries)",
+        gib(img.image_size_bytes),
+        img.entry_count
+    );
+    println!(
+        "Kernel:         {} ({:.1} MiB)",
+        img.kernel_path,
+        mib(img.kernel_size_bytes)
+    );
+    println!(
+        "Initrd:         {} ({:.1} MiB)",
+        img.initrd_path,
+        mib(img.initrd_size_bytes)
+    );
+    if img.payload_files.len() <= 1 {
+        println!(
+            "Rootfs:         {} ({:.2} GiB)",
+            img.rootfs_path,
+            gib(img.rootfs_size_bytes)
+        );
+    } else if verbose || img.payload_files.len() <= 5 {
+        println!(
+            "Rootfs layers:  {} files ({:.2} GiB total)",
+            img.payload_files.len(),
+            gib(img.rootfs_size_bytes)
+        );
+        for layer in &img.payload_files {
+            println!("                - {} ({:.2} GiB)", layer.path, gib(layer.size_bytes));
+        }
+    } else {
+        let mut by_size: Vec<_> = img.payload_files.iter().collect();
+        by_size.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.path.cmp(&b.path)));
+        let shown = 3;
+        println!(
+            "Rootfs layers:  {} files ({:.2} GiB total)",
+            img.payload_files.len(),
+            gib(img.rootfs_size_bytes)
+        );
+        for layer in by_size.iter().take(shown) {
+            println!("                - {} ({:.2} GiB)", layer.path, gib(layer.size_bytes));
+        }
+        println!(
+            "                ... and {} smaller layer(s) (use `--verbose` or `--json` to list all)",
+            img.payload_files.len() - shown
+        );
+    }
+    println!("Total staged:   {:.2} GiB", gib(img.total_staged_bytes));
     println!("RAM boot flag:  {}", img.ram_boot_param);
     println!("Cmdline hint:   {}", img.recommended_cmdline);
     println!(
@@ -137,8 +362,10 @@ fn cmd_inspect(path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Erro
         gib(img.min_ram_bytes),
         gib(img.recommended_ram_bytes)
     );
-    if img.exceeds_fat32_limit {
-        println!("FAT32 warning:  exceeds 4 GiB single-file limit");
+    if img.any_component_exceeds_fat32 {
+        println!("FAT32 warning:  one or more component files exceed 4 GiB");
+    } else if img.raw_iso_exceeds_fat32 {
+        println!("FAT32 note:     raw ISO exceeds 4 GiB, but extracted components fit on FAT32");
     }
 
     print_mode(&compat.guided);
@@ -152,6 +379,281 @@ fn cmd_inspect(path: PathBuf, json: bool) -> Result<(), Box<dyn std::error::Erro
             .unwrap_or("none currently ready")
     );
     Ok(())
+}
+
+fn cmd_plan(
+    iso_path: PathBuf,
+    _mode: BootMode,
+    staging: PathBuf,
+    keep_rescue: bool,
+    state_store: StateStore,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let image = IsoInspector::new().inspect(&iso_path)?;
+    let host = LinuxHost::new().snapshot()?;
+    let strategy = EfiBootNextStrategy::new(state_store);
+    let plan = strategy.plan(
+        &host,
+        &PlanRequest {
+            image,
+            staging_target: Some(staging),
+            keep_rescue,
+            dry_run: true,
+        },
+    )?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+
+    print_plan(&plan);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_prepare(
+    iso_path: PathBuf,
+    _mode: BootMode,
+    staging: PathBuf,
+    keep_rescue: bool,
+    dry_run: bool,
+    yes: bool,
+    state_store: StateStore,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let image = IsoInspector::new().inspect(&iso_path)?;
+    let host = LinuxHost::new().snapshot()?;
+    let strategy = EfiBootNextStrategy::new(state_store);
+    let plan = strategy.plan(
+        &host,
+        &PlanRequest {
+            image,
+            staging_target: Some(staging),
+            keep_rescue,
+            dry_run,
+        },
+    )?;
+
+    if dry_run {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        } else {
+            print_plan(&plan);
+            println!("\nDry run complete — zero files or UEFI variables were modified.");
+        }
+        return Ok(());
+    }
+
+    if !yes {
+        if json {
+            return Err("refusing interactive confirmation with `--json`; pass `--yes` or `--dry-run`".into());
+        }
+        print_plan(&plan);
+        if !confirm_action("Type 'yes' to apply this plan")? {
+            println!("Aborted — nothing was modified.");
+            return Ok(());
+        }
+    }
+
+    let mut progress = CliProgress;
+    let state = strategy.apply(&plan, &mut progress)?;
+    let verification = strategy.verify(&state)?;
+
+    if json {
+        let payload = serde_json::json!({
+            "state": state,
+            "verification": verification,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        if !verification.ok {
+            return Err("post-apply verification reported failures".into());
+        }
+        return Ok(());
+    }
+
+    println!("\nPrepared successfully!\n");
+    if let Some(bootnum) = &state.efi_boot_num {
+        println!("UEFI entry:     Boot{bootnum} ({})", state.efi_label.as_deref().unwrap_or("ramboot"));
+    }
+    if let Some(dir) = &state.staging_dir {
+        println!("Staging dir:    {dir}");
+    }
+    println!("State manifest: {}", strategy.state_store().path().display());
+
+    println!("\nVerification:");
+    for line in &verification.details {
+        println!("  {line}");
+    }
+
+    if !verification.ok {
+        return Err("post-apply verification reported failures".into());
+    }
+
+    println!(
+        "\nNext steps:\n\
+         - Reboot when ready: UEFI BootNext will launch the live OS into RAM ONCE.\n\
+         - Your BootOrder was NOT modified; a normal reboot afterwards returns to your old OS.\n\
+         - To cancel and revert before rebooting, run: `sudo ramboot undo`"
+    );
+    Ok(())
+}
+
+fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(state) = state_store.load()? else {
+        if json {
+            println!("{}", serde_json::json!({ "active": false }));
+        } else {
+            println!("No active ramboot state found at `{}`.", state_store.path().display());
+        }
+        return Ok(());
+    };
+
+    let verification = if verify {
+        let strategy = EfiBootNextStrategy::new(state_store.clone());
+        Some(strategy.verify(&state)?)
+    } else {
+        None
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "active": true,
+            "state": state,
+            "verification": verification,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("Active ramboot state:\n");
+    println!("Manifest:       {}", state_store.path().display());
+    println!("Mode:           {}", state.mode.label());
+    println!("Source image:   {}", state.source_image);
+    if let Some(dir) = &state.staging_dir {
+        println!("Staging dir:    {dir}");
+    }
+    println!("Staged files:   {}", state.staged_files.len());
+    if let Some(bootnum) = &state.efi_boot_num {
+        println!(
+            "UEFI entry:     Boot{bootnum} ({})",
+            state.efi_label.as_deref().unwrap_or("ramboot")
+        );
+    }
+    println!("BootNext armed: {}", state.boot_next_armed);
+    println!("Keep rescue:    {}", state.keep_rescue);
+
+    if let Some(report) = verification {
+        println!("\nVerification ({}):", if report.ok { "OK" } else { "FAILED" });
+        for line in &report.details {
+            println!("  {line}");
+        }
+        if !report.ok {
+            return Err("verification reported failures".into());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_undo(state_store: StateStore, yes: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(state) = state_store.load()? else {
+        if json {
+            println!("{}", serde_json::json!({ "undone": false, "reason": "no active state" }));
+        } else {
+            println!("No active ramboot state found at `{}` — nothing to undo.", state_store.path().display());
+        }
+        return Ok(());
+    };
+
+    if !yes {
+        if json {
+            return Err("refusing interactive confirmation with `--json`; pass `--yes`".into());
+        }
+        println!("This will undo the active ramboot preparation:\n");
+        if let Some(bootnum) = &state.efi_boot_num {
+            println!("  - Clear BootNext if it still points to Boot{bootnum}");
+            println!("  - Delete UEFI entry Boot{bootnum}");
+        }
+        if let Some(dir) = &state.staging_dir {
+            println!(
+                "  - Remove {} staged file(s) inside `{dir}`",
+                state.staged_files.len()
+            );
+        }
+        println!("  - Remove manifest `{}`", state_store.path().display());
+        if !confirm_action("\nType 'yes' to undo")? {
+            println!("Aborted — nothing was modified.");
+            return Ok(());
+        }
+    }
+
+    let strategy = EfiBootNextStrategy::new(state_store);
+    strategy.undo(&state)?;
+
+    if json {
+        println!("{}", serde_json::json!({ "undone": true }));
+    } else {
+        println!("Undo complete — UEFI entry, BootNext (if matching), staged files, and manifest removed.");
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &ExecutionPlan) {
+    println!(
+        "ramboot plan ({}{})\n",
+        plan.mode.label(),
+        if plan.dry_run { " — DRY RUN" } else { "" }
+    );
+    println!("Source image:   {}", plan.image_path);
+    if let (Some(root), Some(fs)) = (&plan.staging_root, &plan.staging_fstype) {
+        println!("Staging mount:  {root} ({fs})");
+    }
+    if let Some(dir) = &plan.staging_dir {
+        println!("Staging dir:    {dir}");
+    }
+    if let (Some(req), Some(avail)) = (plan.staging_space_required_bytes, plan.staging_space_available_bytes) {
+        println!(
+            "Disk space:     {:.2} GiB required (incl. 64 MiB headroom) / {:.2} GiB available",
+            gib(req),
+            gib(avail)
+        );
+    }
+    if let (Some(disk), Some(part)) = (&plan.efi_disk, plan.efi_part_number) {
+        println!("EFI target:     {disk} partition {part}");
+    }
+    if let Some(loader) = &plan.efi_loader_path {
+        println!("EFI loader:     {loader}");
+    }
+    if let Some(label) = &plan.efi_label {
+        println!("EFI label:      {label}");
+    }
+    println!("Cmdline:        {}", plan.cmdline);
+
+    if !plan.warnings.is_empty() {
+        println!("\nWarnings:");
+        for w in &plan.warnings {
+            println!("  [WARN] {w}");
+        }
+    }
+
+    println!("\nFiles to stage ({}):", plan.staged_entries.len());
+    for entry in &plan.staged_entries {
+        println!("  - {} ({:.2} GiB)", entry.dest_relative, gib(entry.size_bytes));
+    }
+
+    println!("\nSteps:");
+    for (i, step) in plan.steps.iter().enumerate() {
+        let marker = if step.destructive { "!" } else { " " };
+        println!("  {}. [{marker}] {}", i + 1, step.description);
+    }
+}
+
+fn confirm_action(prompt: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    print!("{prompt}: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("yes"))
 }
 
 fn print_mode(mode: &ModeReadiness) {
@@ -174,23 +676,32 @@ fn print_finding(f: &CheckFinding) {
     }
 }
 
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
 fn print_help() {
     println!(
-        "ramboot {} — USB-less OS installer toolkit (M1 read-only)\n\
+        "ramboot {} — USB-less OS installer toolkit (M2 Guided BootNext)\n\
          \n\
          USAGE:\n\
            ramboot doctor [--json]\n\
-           ramboot inspect <iso-or-dir> [--json]\n\
+           ramboot inspect <iso-or-dir> [--verbose] [--json]\n\
+           ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--state <path>] [--json]\n\
+           ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]\n\
+           ramboot status [--verify] [--state <path>] [--json]\n\
+           ramboot undo [--yes] [--state <path>] [--json]\n\
            ramboot help\n\
            ramboot --version\n\
          \n\
          NOTES:\n\
-           M1 commands are strictly read-only. Guided (BootNext), kexec, and\n\
-           the interactive TUI wizard follow in M2–M4.",
+           - Guided mode uses `efibootmgr --create-only` + one-shot `BootNext` (never edits BootOrder).\n\
+           - Always preview first with `ramboot plan` or `ramboot prepare --dry-run`.\n\
+           - `kexec` mode (M3) and the interactive TUI wizard (M4) come next.",
         env!("CARGO_PKG_VERSION")
     );
 }

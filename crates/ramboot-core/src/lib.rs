@@ -1,24 +1,34 @@
 pub mod error;
+pub mod guided;
 pub mod host;
 pub mod inspector;
 pub mod preflight;
+pub mod sha256;
 pub mod state;
 pub mod strategy;
 
 pub use error::{RambootError, Result};
+pub use guided::{
+    CommandOutput, CommandRunner, EfiBootNextStrategy, SystemRunner, build_efi_cmdline,
+    efibootmgr_create_args, parse_boot_entries, parse_bootnext, parse_created_bootnum,
+    slug_for_distro, validate_safe_relative_path,
+};
 pub use host::{
     BatteryInfo, FirmwareMode, HostAdapter, HostSnapshot, LinuxHost, LockdownMode, MemoryInfo,
-    MountInfo, PartitionInfo, SecureBootState, ToolAvailability,
+    MountInfo, PartitionInfo, SecureBootState, StagingTarget, ToolAvailability,
+    available_space_bytes, is_fat_filesystem, parse_df_available_bytes, parse_findmnt_json,
+    parse_partition_device, resolve_staging_target,
 };
 pub use inspector::{
-    DistroFamily, ImageDescriptor, ImageInspector, IsoEntry, IsoInspector,
+    DistroFamily, ImageDescriptor, ImageInspector, IsoEntry, IsoInspector, PayloadFile,
 };
 pub use preflight::{
     CheckFinding, CheckSeverity, CompatibilityReport, DoctorReport, ModeReadiness,
     PreflightChecker,
 };
-pub use state::AppliedState;
+pub use sha256::{Sha256, sha256_bytes, sha256_file};
+pub use state::{AppliedState, DEFAULT_STATE_PATH, STATE_SCHEMA_VERSION, StagedFileRecord, StateStore};
 pub use strategy::{
     BootMode, BootStrategy, CompatibilityStatus, ExecutionPlan, PlanRequest, PlanStep,
-    ProgressSink, VerificationReport,
+    PlannedFileCopy, ProgressSink, VerificationReport,
 };

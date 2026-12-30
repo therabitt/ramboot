@@ -38,12 +38,43 @@ pub struct PlanStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedFileCopy {
+    pub source_in_image: String,
+    pub dest_relative: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionPlan {
     pub mode: BootMode,
     pub image_path: String,
     pub cmdline: String,
     pub dry_run: bool,
     pub keep_rescue: bool,
+    #[serde(default)]
+    pub staging_root: Option<String>,
+    #[serde(default)]
+    pub staging_dir: Option<String>,
+    #[serde(default)]
+    pub staging_fstype: Option<String>,
+    #[serde(default)]
+    pub staging_uuid: Option<String>,
+    #[serde(default)]
+    pub staging_space_required_bytes: Option<u64>,
+    #[serde(default)]
+    pub staging_space_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub efi_disk: Option<String>,
+    #[serde(default)]
+    pub efi_part_number: Option<u32>,
+    #[serde(default)]
+    pub efi_loader_path: Option<String>,
+    #[serde(default)]
+    pub efi_label: Option<String>,
+    #[serde(default)]
+    pub staged_entries: Vec<PlannedFileCopy>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub steps: Vec<PlanStep>,
 }
 

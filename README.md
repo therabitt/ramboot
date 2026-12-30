@@ -4,29 +4,34 @@ A single-binary Rust tool (CLI + TUI, future GUI) to safely install or replace a
 
 > Read the full design blueprint in [docs/blueprint.md](docs/blueprint.md).
 
-## Current Status: M1 (`inspect` & `doctor` — 100% read-only)
+## Current Status: M2 (`EfiBootNextStrategy` — Guided Mode)
 
 - Workspace split cleanly into `ramboot-core` (engine logic, zero UI deps) and `ramboot-cli` (CLI frontend; TUI planned for M4).
-- **Zero destructive writes** in M1.
+- Zero external runtime or extra crate dependencies (only `serde`, `serde_json`, `thiserror`; pure-Rust FIPS 180-4 SHA-256).
 - Working commands:
-  - `ramboot doctor [--json]` — checks UEFI, Secure Boot, kernel lockdown, RAM, root filesystem, available boot tools (`efibootmgr`, `kexec`, `bsdtar`, `xorriso`, `lsblk`, `blkid`, `findmnt`), and battery level.
-  - `ramboot inspect <iso-or-dir> [--json]` — inspects an ISO image (or extracted directory tree) for Arch (`archiso`), Debian (`live-boot`), Ubuntu (`casper`), or Fedora (`dracut`), calculates RAM headroom, and evaluates readiness for both **Guided (`BootNext`)** and **Minimal Disk Touch (`kexec`)** modes.
+  - `ramboot doctor [--json]` — checks UEFI, Secure Boot, kernel lockdown, RAM, root filesystem, Btrfs multi-mountpoints, available boot tools (`efibootmgr`, `kexec`, `bsdtar`, `xorriso`, `lsblk`, `blkid`, `findmnt`, `grub-reboot`), and battery level.
+  - `ramboot inspect <iso-or-dir> [--verbose] [--json]` — inspects Arch (`archiso`), Debian (`live-boot`), Ubuntu (`casper`, including layered `.squashfs` payloads), or Fedora (`dracut`) images, calculates RAM headroom, and distinguishes raw-ISO vs per-component FAT32 4 GiB limits.
+  - `ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--json]` — read-only execution plan with staging space check, distro-specific RAM boot cmdline, and exact `efibootmgr --create-only` summary.
+  - `ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--json]` — extracts boot/payload files safely, computes & verifies SHA-256 digests, registers a UEFI entry via `efibootmgr --create-only` (without touching `BootOrder`), arms one-shot `BootNext`, writes an atomic JSON manifest, and auto-rolls back on failure.
+  - `ramboot status [--verify] [--json]` — shows the active manifest and optionally re-verifies SHA-256 digests and UEFI `BootNext`.
+  - `ramboot undo [--yes]` — clears `BootNext` (only if still pointing to ramboot), deletes the created `BootXXXX` entry, removes only owned staged files inside `<staging>/ramboot/<slug>`, and deletes the manifest.
 
 ## Build & Run
 
 ```bash
-cargo test
-cargo run -- doctor
-cargo run -- inspect /path/to/distro.iso
-cargo run -- doctor --json
+cargo test --offline
+cargo run --offline -- doctor
+cargo run --offline -- inspect /path/to/distro.iso
+cargo run --offline -- plan /path/to/distro.iso --mode guided --staging /boot
+cargo run --offline -- prepare /path/to/distro.iso --mode guided --staging /boot --dry-run
 ```
 
 ## Roadmap
 
 - **M1 (Done):** `ramboot-core` foundations, `LinuxHost`, `IsoInspector`, `PreflightChecker`, read-only `inspect` & `doctor`.
-- **M2:** `EfiBootNextStrategy` (`--mode guided`), `ExecutionPlan` + `--dry-run`, SHA-256 verification, JSON manifest, `status` & `undo`.
+- **M2 (Done):** `EfiBootNextStrategy` (`--mode guided`), Btrfs `MOUNTPOINTS`, layered squashfs support, pure-Rust SHA-256 verification, atomic JSON manifest, `plan`, `prepare`, `status`, `undo`, and automatic rollback.
 - **M3:** `KexecStrategy` (`--mode kexec`), starting with Arch `archiso` disk-backed ISO + `copytoram`.
-- **M4:** `ratatui` interactive TUI wizard, `--keep-rescue`, `cleanup`, QEMU/OVMF test harness.
+- **M4:** `ratatui` interactive TUI wizard, `--keep-rescue` installer helper, `cleanup`, QEMU/OVMF test harness.
 - **V2–V4:** Windows→Linux, Windows→Windows, Linux→Windows, and `ramboot-gui`.
 
 *(Working title `ramboot` — Indonesian pun on "rambut" / hair; easy to rename before first public release.)*
