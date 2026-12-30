@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{RambootError, Result};
 use crate::guided::{
-    CommandRunner, SystemRunner, remove_owned_files, slug_for_distro, validate_safe_relative_path,
-    validate_staging_containment,
+    CommandRunner, SystemRunner, remove_owned_files, slug_for_distro, validate_initrd_file,
+    validate_kernel_header, validate_safe_relative_path, validate_staging_containment,
 };
 use crate::host::{
     HostSnapshot, StagingTarget, available_space_bytes, iso_fs_relative_path, probe_iso_label,
@@ -456,6 +456,10 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
             let kernel_file = &staged_files[0];
             let initrd_file = &staged_files[1];
 
+            // Validate extracted kernel & initrd headers BEFORE calling `kexec -l`.
+            validate_kernel_header(Path::new(kernel_file), false)?;
+            validate_initrd_file(Path::new(initrd_file))?;
+
             step_idx += 1;
             progress.on_step(
                 step_idx,
@@ -686,7 +690,13 @@ mod tests {
                     let member = &args[dest_idx + 1];
                     let out_path = dest.join(member);
                     fs::create_dir_all(out_path.parent().unwrap())?;
-                    fs::write(&out_path, b"boot-data-12")?;
+                    if member.contains("vmlinuz") {
+                        let mut bz = vec![0u8; 0x210];
+                        bz[0x202..0x206].copy_from_slice(b"HdrS");
+                        fs::write(&out_path, &bz)?;
+                    } else {
+                        fs::write(&out_path, b"boot-data-12")?;
+                    }
                     Ok(CommandOutput {
                         success: true,
                         stdout: String::new(),
@@ -798,7 +808,7 @@ mod tests {
             image_size_bytes: 1024,
             distro,
             kernel_path: kernel.into(),
-            kernel_size_bytes: 12,
+            kernel_size_bytes: 0x210,
             initrd_path: initrd.into(),
             initrd_size_bytes: 12,
             rootfs_path: rootfs.into(),
@@ -807,7 +817,7 @@ mod tests {
                 path: rootfs.into(),
                 size_bytes: 512,
             }],
-            total_staged_bytes: 536,
+            total_staged_bytes: 0x210 + 12 + 512,
             ram_boot_param: flag.into(),
             recommended_cmdline: cmdline.into(),
             min_ram_bytes: 512 * MIB,

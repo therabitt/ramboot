@@ -19,11 +19,11 @@ pub use guided::{
     CommandOutput, CommandRunner, EfiBootNextStrategy, RAMBOOT_DIR_NAME, RESCUE_README_NAME,
     STAGING_MANIFEST_NAME, SystemRunner, build_efi_cmdline, efibootmgr_create_args,
     parse_boot_entries, parse_bootnext, parse_created_bootnum, slug_for_distro,
-    validate_safe_relative_path,
+    validate_initrd_file, validate_kernel_header, validate_safe_relative_path,
 };
 pub use host::{
-    BatteryInfo, FirmwareMode, HostAdapter, HostSnapshot, LinuxHost, LockdownMode, MemoryInfo,
-    MountInfo, PartitionInfo, SecureBootState, StagingTarget, ToolAvailability,
+    BatteryInfo, FindmntRecord, FirmwareMode, HostAdapter, HostSnapshot, LinuxHost, LockdownMode,
+    MemoryInfo, MountInfo, PartitionInfo, SecureBootState, StagingTarget, ToolAvailability,
     available_space_bytes, is_fat_filesystem, iso_fs_relative_path, parse_df_available_bytes,
     parse_findmnt_json, parse_findmnt_source_and_subvol, parse_partition_device, probe_iso_label,
     probe_kexec_loaded, resolve_staging_target,
