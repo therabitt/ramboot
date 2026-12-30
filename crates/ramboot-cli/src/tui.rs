@@ -10,9 +10,9 @@ use std::process::Command;
 
 use ramboot_core::{
     BootMode, BootStrategy, CheckSeverity, DEFAULT_KEXEC_WORKDIR, EfiBootNextStrategy,
-    ExecutionPlan, HostAdapter, HostSnapshot, ImageDescriptor, ImageInspector, IsoInspector,
-    KexecStrategy, LinuxHost, PlanRequest, PreflightChecker, ProgressSink, StateStore,
-    cleanup_manifest, delete_orphan_efi_entry, discover_cleanup, is_fat_filesystem,
+    ExecutionPlan, HostAdapter, HostSnapshot, ImageDescriptor, ImageInspector, IpxeEspStrategy,
+    IsoInspector, KexecStrategy, LinuxHost, PlanRequest, PreflightChecker, ProgressSink,
+    StateStore, cleanup_manifest, delete_orphan_efi_entry, discover_cleanup, is_fat_filesystem,
 };
 
 struct TuiProgress {
@@ -441,12 +441,23 @@ fn run_install_wizard(
                 _ => return Ok(()),
             }
         }
+        BootMode::Ipxe => {
+            show_message(
+                guard,
+                pal,
+                "iPXE Mode",
+                "Use CLI: `ramboot prepare --mode ipxe --efi <netboot.xyz.efi> --staging /boot`",
+                false,
+            );
+            return Ok(());
+        }
     };
 
     // Step 5: Plan preview + confirm / dry-run.
     let strategy: Box<dyn BootStrategy> = match mode {
         BootMode::Guided => Box::new(EfiBootNextStrategy::new(state_store.clone())),
         BootMode::Kexec => Box::new(KexecStrategy::new(state_store.clone())),
+        BootMode::Ipxe => Box::new(IpxeEspStrategy::new(state_store.clone())),
     };
 
     let plan = match strategy.plan(
@@ -729,6 +740,7 @@ fn run_cleanup_menu(
             let strategy: Box<dyn BootStrategy> = match active.state.mode {
                 BootMode::Guided => Box::new(EfiBootNextStrategy::new(state_store.clone())),
                 BootMode::Kexec => Box::new(KexecStrategy::new(state_store.clone())),
+                BootMode::Ipxe => Box::new(IpxeEspStrategy::new(state_store.clone())),
             };
             match strategy.verify(&active.state) {
                 Ok(report) => {

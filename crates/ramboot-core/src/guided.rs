@@ -805,7 +805,7 @@ pub fn validate_kernel_header(path: &Path, require_efi_stub: bool) -> Result<()>
     Ok(())
 }
 
-fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
+pub(crate) fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     file_len: u64,
     prefix: &[u8],
@@ -1051,7 +1051,7 @@ pub fn efibootmgr_create_args(
     ]
 }
 
-fn to_efi_path(path: &Path) -> String {
+pub(crate) fn to_efi_path(path: &Path) -> String {
     let mut s = path.to_string_lossy().replace('/', "\\");
     if !s.starts_with('\\') {
         s.insert(0, '\\');

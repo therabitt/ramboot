@@ -3,6 +3,7 @@ pub mod error;
 pub mod guided;
 pub mod host;
 pub mod inspector;
+pub mod ipxe;
 pub mod kexec;
 pub mod preflight;
 pub mod sha256;
@@ -30,6 +31,10 @@ pub use host::{
 };
 pub use inspector::{
     DistroFamily, ImageDescriptor, ImageInspector, IsoEntry, IsoInspector, PayloadFile,
+};
+pub use ipxe::{
+    IPXE_DEFAULT_LABEL, IPXE_SLUG, IpxeEspStrategy, NetworkSummary, probe_network_summary,
+    validate_efi_binary,
 };
 pub use kexec::{
     DEFAULT_KEXEC_WORKDIR, KexecStrategy, build_kexec_cmdline, kexec_load_args,

@@ -279,7 +279,7 @@ impl PreflightChecker {
                 message: "A single boot/payload file exceeds the 4 GiB FAT32 single-file limit."
                     .into(),
                 hint: Some(
-                    "FAT32 component staging cannot hold a file > 4 GiB; use a non-FAT32 staging path, kexec mode, or split payload."
+                    "FAT32 component staging cannot hold a file > 4 GiB; use `--mode kexec` or `--mode ipxe` (~1 MiB EFI netboot loader)."
                         .into(),
                 ),
             });

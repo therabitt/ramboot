@@ -208,6 +208,10 @@ pub fn cleanup_manifest_with_runner<R: CommandRunner + 'static>(
             let strategy = KexecStrategy::with_runner_and_probe(runner, state_store, || Some(true));
             strategy.undo(state)
         }
+        BootMode::Ipxe => {
+            let strategy = EfiBootNextStrategy::with_runner(runner, state_store);
+            strategy.undo(state)
+        }
     }
 }
 
