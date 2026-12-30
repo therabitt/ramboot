@@ -11,6 +11,7 @@ use crate::state::AppliedState;
 pub enum BootMode {
     Guided,
     Kexec,
+    Ipxe,
 }
 
 impl BootMode {
@@ -18,6 +19,7 @@ impl BootMode {
         match self {
             BootMode::Guided => "Guided (UEFI BootNext + RAM copy)",
             BootMode::Kexec => "Minimal Disk Touch (kexec)",
+            BootMode::Ipxe => "Network Boot (iPXE / netboot.xyz ESP)",
         }
     }
 }
