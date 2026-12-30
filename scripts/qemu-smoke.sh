@@ -39,7 +39,9 @@ if [[ ! -f "$DISK_PATH" ]]; then
   qemu-img create -f qcow2 "$DISK_PATH" 20G
 fi
 
-cp -f "$OVMF_VARS" "$VARS_COPY"
+if [[ ! -f "$VARS_COPY" || "${RESET_VARS:-0}" == "1" ]]; then
+  cp -f "$OVMF_VARS" "$VARS_COPY"
+fi
 
 EXTRA_ARGS=()
 if [[ -n "$IMAGE" ]]; then

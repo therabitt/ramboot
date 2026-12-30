@@ -702,6 +702,21 @@ fn cmd_cleanup(
         return Ok(());
     }
 
+    // Fail fast on `--keep-rescue` before prompting the user for confirmation.
+    if !force {
+        let rescue_blocked = discovery
+            .active_manifest
+            .iter()
+            .chain(discovery.staged_manifests.iter())
+            .any(|m| m.state.keep_rescue);
+        if rescue_blocked {
+            return Err(
+                "one or more entries are marked `--keep-rescue`; verify your new OS boots cleanly, then re-run with `--force`"
+                    .into(),
+            );
+        }
+    }
+
     if !yes {
         if json {
             return Err("refusing interactive confirmation with `--json`; pass `--yes`".into());
