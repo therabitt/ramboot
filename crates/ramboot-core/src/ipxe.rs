@@ -18,7 +18,8 @@ use crate::error::{RambootError, Result};
 use crate::guided::{
     CommandOutput, CommandRunner, EfiBootNextStrategy, RAMBOOT_DIR_NAME, RESCUE_README_NAME,
     STAGING_MANIFEST_NAME, SystemRunner, has_valid_pe_signature, parse_bootnext,
-    parse_created_bootnum, remove_owned_files, to_efi_path, validate_staging_containment,
+    parse_created_bootnum, remove_owned_files, to_efi_path, validate_safe_relative_path,
+    validate_staging_containment,
 };
 use crate::host::{
     FirmwareMode, HostSnapshot, StagingTarget, is_fat_filesystem, resolve_staging_target,
@@ -469,8 +470,16 @@ impl<R: CommandRunner + 'static> BootStrategy for IpxeEspStrategy<R> {
                     entry.size_bytes as f64 / MIB as f64
                 ),
             );
+            let dest_rel = validate_safe_relative_path(&entry.dest_relative)?;
+            if dest_rel.components().count() != 1 {
+                return Err(RambootError::UnsafePath(format!(
+                    "iPXE destination `{}` must be a single file name inside `{}`",
+                    entry.dest_relative,
+                    staging_dir.display()
+                )));
+            }
             let src_hash = sha256_file(src_path)?;
-            let dest = staging_dir.join(&entry.dest_relative);
+            let dest = staging_dir.join(&dest_rel);
             fs::copy(src_path, &dest)?;
             created_files.push(dest.clone());
 
@@ -904,6 +913,52 @@ mod tests {
         assert!(!mock.state.borrow().has_entry_0007);
         assert_eq!(mock.state.borrow().boot_next, None);
         assert!(!stage_root.join("ramboot").exists());
+        assert!(!state_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipxe_apply_rejects_traversal_and_absolute_dest_relative() {
+        let base = std::env::temp_dir().join(format!("ramboot_ipxe_trav_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let stage_root = base.join("boot");
+        let state_path = base.join("state/state.json");
+        fs::create_dir_all(&stage_root).unwrap();
+
+        let good_efi = base.join("ipxe.efi");
+        fs::write(&good_efi, synthetic_efi_bytes()).unwrap();
+        let target = StagingTarget {
+            input_path: stage_root.to_string_lossy().to_string(),
+            mount_root: stage_root.to_string_lossy().to_string(),
+            source: "/dev/nvme0n1p1".into(),
+            btrfs_subvol: None,
+            fstype: "vfat".into(),
+            uuid: None,
+            partuuid: None,
+            disk_path: Some("/dev/nvme0n1".into()),
+            part_number: Some(1),
+            available_bytes: 100 * MIB,
+        };
+
+        let strategy = IpxeEspStrategy::with_runner_and_network(
+            MockEfiRunner::new(false),
+            StateStore::new(&state_path),
+            || NetworkSummary {
+                wired_up: vec!["eth0".into()],
+                wifi_up: Vec::new(),
+            },
+        );
+        let mut plan = strategy
+            .plan_with_target(&sample_host(), &good_efi, &target, false, false)
+            .unwrap();
+
+        for bad in ["../escape.efi", "/tmp/escape.efi", "nested/dir.efi"] {
+            plan.staged_entries[0].dest_relative = bad.into();
+            let err = strategy.apply(&plan, &mut NoopProgress).unwrap_err();
+            assert!(matches!(err, RambootError::UnsafePath(_)), "expected UnsafePath for `{bad}`, got {err}");
+        }
+
+        assert!(!base.join("escape.efi").exists());
         assert!(!state_path.exists());
         let _ = fs::remove_dir_all(&base);
     }
