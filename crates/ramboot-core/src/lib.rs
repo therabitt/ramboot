@@ -2,6 +2,7 @@ pub mod error;
 pub mod guided;
 pub mod host;
 pub mod inspector;
+pub mod kexec;
 pub mod preflight;
 pub mod sha256;
 pub mod state;
@@ -16,11 +17,15 @@ pub use guided::{
 pub use host::{
     BatteryInfo, FirmwareMode, HostAdapter, HostSnapshot, LinuxHost, LockdownMode, MemoryInfo,
     MountInfo, PartitionInfo, SecureBootState, StagingTarget, ToolAvailability,
-    available_space_bytes, is_fat_filesystem, parse_df_available_bytes, parse_findmnt_json,
-    parse_partition_device, resolve_staging_target,
+    available_space_bytes, is_fat_filesystem, iso_fs_relative_path, parse_df_available_bytes,
+    parse_findmnt_json, parse_findmnt_source_and_subvol, parse_partition_device, probe_iso_label,
+    probe_kexec_loaded, resolve_staging_target,
 };
 pub use inspector::{
     DistroFamily, ImageDescriptor, ImageInspector, IsoEntry, IsoInspector, PayloadFile,
+};
+pub use kexec::{
+    DEFAULT_KEXEC_WORKDIR, KexecStrategy, build_kexec_cmdline, kexec_load_args,
 };
 pub use preflight::{
     CheckFinding, CheckSeverity, CompatibilityReport, DoctorReport, ModeReadiness,

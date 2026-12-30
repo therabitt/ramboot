@@ -4,17 +4,19 @@ A single-binary Rust tool (CLI + TUI, future GUI) to safely install or replace a
 
 > Read the full design blueprint in [docs/blueprint.md](docs/blueprint.md).
 
-## Current Status: M2 (`EfiBootNextStrategy` — Guided Mode)
+## Current Status: M3 (`EfiBootNextStrategy` + `KexecStrategy`)
 
 - Workspace split cleanly into `ramboot-core` (engine logic, zero UI deps) and `ramboot-cli` (CLI frontend; TUI planned for M4).
 - Zero external runtime or extra crate dependencies (only `serde`, `serde_json`, `thiserror`; pure-Rust FIPS 180-4 SHA-256).
 - Working commands:
   - `ramboot doctor [--json]` — checks UEFI, Secure Boot, kernel lockdown, RAM, root filesystem, Btrfs multi-mountpoints, available boot tools (`efibootmgr`, `kexec`, `bsdtar`, `xorriso`, `lsblk`, `blkid`, `findmnt`, `grub-reboot`), and battery level.
   - `ramboot inspect <iso-or-dir> [--verbose] [--json]` — inspects Arch (`archiso`), Debian (`live-boot`), Ubuntu (`casper`, including layered `.squashfs` payloads), or Fedora (`dracut`) images, calculates RAM headroom, and distinguishes raw-ISO vs per-component FAT32 4 GiB limits.
-  - `ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--json]` — read-only execution plan with staging space check, distro-specific RAM boot cmdline, and exact `efibootmgr --create-only` summary.
-  - `ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--json]` — extracts boot/payload files safely, computes & verifies SHA-256 digests, registers a UEFI entry via `efibootmgr --create-only` (without touching `BootOrder`), arms one-shot `BootNext`, writes an atomic JSON manifest, and auto-rolls back on failure.
-  - `ramboot status [--verify] [--json]` — shows the active manifest and optionally re-verifies SHA-256 digests and UEFI `BootNext`.
-  - `ramboot undo [--yes]` — clears `BootNext` (only if still pointing to ramboot), deletes the created `BootXXXX` entry, removes only owned staged files inside `<staging>/ramboot/<slug>`, and deletes the manifest.
+  - `ramboot plan <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--keep-rescue] [--json]` — read-only execution plan for both **Guided (`BootNext`)** and **Minimal Disk Touch (`kexec`)** modes.
+  - `ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--json]` — prepares the boot target safely with SHA-256 verification, atomic JSON manifest, and automatic rollback on failure.
+    - **Guided mode:** extracts components onto FAT32/ESP, uses `efibootmgr --create-only` (never edits `BootOrder`), and arms one-shot `BootNext`.
+    - **kexec mode:** extracts only kernel + initrd into `/run/ramboot/<slug>` (tmpfs), resolves Btrfs subvolume loopback paths, calls `kexec -l` (never reboots automatically), and lets you trigger `sudo systemctl kexec` or cancel with `sudo ramboot undo`.
+  - `ramboot status [--verify] [--json]` — shows the active manifest (either mode) and verifies SHA-256 digests + UEFI `BootNext` or `/sys/kernel/kexec_loaded`.
+  - `ramboot undo [--yes]` — cleanly reverts the active Guided (`BootNext`/entry + staged files) or `kexec` (`kexec -u` + temp files) preparation and removes the manifest.
 
 ## Build & Run
 
@@ -23,14 +25,15 @@ cargo test --offline
 cargo run --offline -- doctor
 cargo run --offline -- inspect /path/to/distro.iso
 cargo run --offline -- plan /path/to/distro.iso --mode guided --staging /boot
-cargo run --offline -- prepare /path/to/distro.iso --mode guided --staging /boot --dry-run
+cargo run --offline -- plan /path/to/distro.iso --mode kexec
+cargo run --offline -- prepare /path/to/distro.iso --mode kexec --dry-run
 ```
 
 ## Roadmap
 
 - **M1 (Done):** `ramboot-core` foundations, `LinuxHost`, `IsoInspector`, `PreflightChecker`, read-only `inspect` & `doctor`.
 - **M2 (Done):** `EfiBootNextStrategy` (`--mode guided`), Btrfs `MOUNTPOINTS`, layered squashfs support, pure-Rust SHA-256 verification, atomic JSON manifest, `plan`, `prepare`, `status`, `undo`, and automatic rollback.
-- **M3:** `KexecStrategy` (`--mode kexec`), starting with Arch `archiso` disk-backed ISO + `copytoram`.
+- **M3 (Done):** `KexecStrategy` (`--mode kexec`), Btrfs subvolume loopback path resolution, `blkid` ISO label detection for Fedora, `/sys/kernel/kexec_loaded` verification, safe `kexec -l` / `kexec -u` lifecycle, and rollback.
 - **M4:** `ratatui` interactive TUI wizard, `--keep-rescue` installer helper, `cleanup`, QEMU/OVMF test harness.
 - **V2–V4:** Windows→Linux, Windows→Windows, Linux→Windows, and `ramboot-gui`.
 

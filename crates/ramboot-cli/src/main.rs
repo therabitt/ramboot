@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ramboot_core::{
-    BootMode, BootStrategy, CheckFinding, CheckSeverity, DEFAULT_STATE_PATH, EfiBootNextStrategy,
-    ExecutionPlan, HostAdapter, ImageInspector, IsoInspector, LinuxHost, ModeReadiness,
-    PlanRequest, PreflightChecker, ProgressSink, StateStore,
+    BootMode, BootStrategy, CheckFinding, CheckSeverity, DEFAULT_KEXEC_WORKDIR, DEFAULT_STATE_PATH,
+    EfiBootNextStrategy, ExecutionPlan, HostAdapter, ImageInspector, IsoInspector, KexecStrategy,
+    LinuxHost, ModeReadiness, PlanRequest, PreflightChecker, ProgressSink, StateStore,
 };
 
 struct CliProgress;
@@ -61,15 +61,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
         "plan" => {
-            let opts = parse_args(rest, &["--json", "--keep-rescue", "--mode", "--staging", "--state"])?;
+            let opts = parse_args(
+                rest,
+                &[
+                    "--json",
+                    "--keep-rescue",
+                    "--mode",
+                    "--staging",
+                    "--workdir",
+                    "--state",
+                ],
+            )?;
             if opts.positionals.len() != 1 {
-                return Err("usage: `ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--state <path>] [--json]`".into());
+                return Err("usage: `ramboot plan <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--keep-rescue] [--state <path>] [--json]`".into());
             }
             let mode = parse_mode(opts.value("--mode").unwrap_or("guided"))?;
-            let staging = opts
-                .value("--staging")
-                .map(PathBuf::from)
-                .ok_or("missing required `--staging <path>` argument")?;
+            let staging = match mode {
+                BootMode::Guided => Some(
+                    opts.value("--staging")
+                        .map(PathBuf::from)
+                        .ok_or("missing required `--staging <path>` argument for `--mode guided`")?,
+                ),
+                BootMode::Kexec => opts.value("--workdir").map(PathBuf::from),
+            };
             let state_store = make_state_store(opts.value("--state"));
             cmd_plan(
                 PathBuf::from(&opts.positionals[0]),
@@ -90,17 +104,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "--yes",
                     "--mode",
                     "--staging",
+                    "--workdir",
                     "--state",
                 ],
             )?;
             if opts.positionals.len() != 1 {
-                return Err("usage: `ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]`".into());
+                return Err("usage: `ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]`".into());
             }
             let mode = parse_mode(opts.value("--mode").unwrap_or("guided"))?;
-            let staging = opts
-                .value("--staging")
-                .map(PathBuf::from)
-                .ok_or("missing required `--staging <path>` argument")?;
+            let staging = match mode {
+                BootMode::Guided => Some(
+                    opts.value("--staging")
+                        .map(PathBuf::from)
+                        .ok_or("missing required `--staging <path>` argument for `--mode guided`")?,
+                ),
+                BootMode::Kexec => opts.value("--workdir").map(PathBuf::from),
+            };
             let state_store = make_state_store(opts.value("--state"));
             cmd_prepare(
                 PathBuf::from(&opts.positionals[0]),
@@ -154,7 +173,7 @@ impl ParsedArgs {
 }
 
 fn parse_args(args: &[String], allowed: &[&str]) -> Result<ParsedArgs, Box<dyn std::error::Error>> {
-    let value_flags = ["--mode", "--staging", "--state"];
+    let value_flags = ["--mode", "--staging", "--workdir", "--state"];
     let mut out = ParsedArgs {
         positionals: Vec::new(),
         flags: Vec::new(),
@@ -204,9 +223,7 @@ fn parse_args(args: &[String], allowed: &[&str]) -> Result<ParsedArgs, Box<dyn s
 fn parse_mode(raw: &str) -> Result<BootMode, Box<dyn std::error::Error>> {
     match raw.to_ascii_lowercase().as_str() {
         "guided" => Ok(BootMode::Guided),
-        "kexec" => Err(
-            "mode `kexec` is planned for M3; currently supported mode is `--mode guided`".into(),
-        ),
+        "kexec" => Ok(BootMode::Kexec),
         other => Err(format!("unknown mode `{other}` (expected `guided` or `kexec`)").into()),
     }
 }
@@ -381,22 +398,29 @@ fn cmd_inspect(path: PathBuf, verbose: bool, json: bool) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn build_strategy(mode: BootMode, state_store: StateStore) -> Box<dyn BootStrategy> {
+    match mode {
+        BootMode::Guided => Box::new(EfiBootNextStrategy::new(state_store)),
+        BootMode::Kexec => Box::new(KexecStrategy::new(state_store)),
+    }
+}
+
 fn cmd_plan(
     iso_path: PathBuf,
-    _mode: BootMode,
-    staging: PathBuf,
+    mode: BootMode,
+    staging: Option<PathBuf>,
     keep_rescue: bool,
     state_store: StateStore,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let image = IsoInspector::new().inspect(&iso_path)?;
     let host = LinuxHost::new().snapshot()?;
-    let strategy = EfiBootNextStrategy::new(state_store);
+    let strategy = build_strategy(mode, state_store);
     let plan = strategy.plan(
         &host,
         &PlanRequest {
             image,
-            staging_target: Some(staging),
+            staging_target: staging,
             keep_rescue,
             dry_run: true,
         },
@@ -414,8 +438,8 @@ fn cmd_plan(
 #[allow(clippy::too_many_arguments)]
 fn cmd_prepare(
     iso_path: PathBuf,
-    _mode: BootMode,
-    staging: PathBuf,
+    mode: BootMode,
+    staging: Option<PathBuf>,
     keep_rescue: bool,
     dry_run: bool,
     yes: bool,
@@ -424,12 +448,13 @@ fn cmd_prepare(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let image = IsoInspector::new().inspect(&iso_path)?;
     let host = LinuxHost::new().snapshot()?;
-    let strategy = EfiBootNextStrategy::new(state_store);
+    let state_path = state_store.path().to_path_buf();
+    let strategy = build_strategy(mode, state_store);
     let plan = strategy.plan(
         &host,
         &PlanRequest {
             image,
-            staging_target: Some(staging),
+            staging_target: staging,
             keep_rescue,
             dry_run,
         },
@@ -440,7 +465,7 @@ fn cmd_prepare(
             println!("{}", serde_json::to_string_pretty(&plan)?);
         } else {
             print_plan(&plan);
-            println!("\nDry run complete — zero files or UEFI variables were modified.");
+            println!("\nDry run complete — zero files, kexec buffers, or UEFI variables were modified.");
         }
         return Ok(());
     }
@@ -474,12 +499,15 @@ fn cmd_prepare(
 
     println!("\nPrepared successfully!\n");
     if let Some(bootnum) = &state.efi_boot_num {
-        println!("UEFI entry:     Boot{bootnum} ({})", state.efi_label.as_deref().unwrap_or("ramboot"));
+        println!(
+            "UEFI entry:     Boot{bootnum} ({})",
+            state.efi_label.as_deref().unwrap_or("ramboot")
+        );
     }
     if let Some(dir) = &state.staging_dir {
-        println!("Staging dir:    {dir}");
+        println!("Workdir:        {dir}");
     }
-    println!("State manifest: {}", strategy.state_store().path().display());
+    println!("State manifest: {}", state_path.display());
 
     println!("\nVerification:");
     for line in &verification.details {
@@ -490,12 +518,21 @@ fn cmd_prepare(
         return Err("post-apply verification reported failures".into());
     }
 
-    println!(
-        "\nNext steps:\n\
-         - Reboot when ready: UEFI BootNext will launch the live OS into RAM ONCE.\n\
-         - Your BootOrder was NOT modified; a normal reboot afterwards returns to your old OS.\n\
-         - To cancel and revert before rebooting, run: `sudo ramboot undo`"
-    );
+    match state.mode {
+        BootMode::Guided => println!(
+            "\nNext steps:\n\
+             - Reboot when ready: UEFI BootNext will launch the live OS into RAM ONCE.\n\
+             - Your BootOrder was NOT modified; a normal reboot afterwards returns to your old OS.\n\
+             - To cancel and revert before rebooting, run: `sudo ramboot undo`"
+        ),
+        BootMode::Kexec => println!(
+            "\nNext steps:\n\
+             - Jump into the live OS cleanly: `sudo systemctl kexec` (recommended)\n\
+             - Or jump immediately: `sudo kexec -e`\n\
+             - To cancel and unload from RAM: `sudo ramboot undo`\n\
+             - Note: a normal firmware reboot boots your current OS untouched."
+        ),
+    }
     Ok(())
 }
 
@@ -509,8 +546,9 @@ fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), B
         return Ok(());
     };
 
+    let state_path = state_store.path().to_path_buf();
     let verification = if verify {
-        let strategy = EfiBootNextStrategy::new(state_store.clone());
+        let strategy = build_strategy(state.mode, state_store);
         Some(strategy.verify(&state)?)
     } else {
         None
@@ -527,11 +565,11 @@ fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), B
     }
 
     println!("Active ramboot state:\n");
-    println!("Manifest:       {}", state_store.path().display());
+    println!("Manifest:       {}", state_path.display());
     println!("Mode:           {}", state.mode.label());
     println!("Source image:   {}", state.source_image);
     if let Some(dir) = &state.staging_dir {
-        println!("Staging dir:    {dir}");
+        println!("Workdir:        {dir}");
     }
     println!("Staged files:   {}", state.staged_files.len());
     if let Some(bootnum) = &state.efi_boot_num {
@@ -540,8 +578,10 @@ fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), B
             state.efi_label.as_deref().unwrap_or("ramboot")
         );
     }
-    println!("BootNext armed: {}", state.boot_next_armed);
-    println!("Keep rescue:    {}", state.keep_rescue);
+    if state.mode == BootMode::Guided {
+        println!("BootNext armed: {}", state.boot_next_armed);
+        println!("Keep rescue:    {}", state.keep_rescue);
+    }
 
     if let Some(report) = verification {
         println!("\nVerification ({}):", if report.ok { "OK" } else { "FAILED" });
@@ -570,6 +610,9 @@ fn cmd_undo(state_store: StateStore, yes: bool, json: bool) -> Result<(), Box<dy
             return Err("refusing interactive confirmation with `--json`; pass `--yes`".into());
         }
         println!("This will undo the active ramboot preparation:\n");
+        if state.mode == BootMode::Kexec {
+            println!("  - Unload the staged kexec kernel from RAM (`kexec -u`)");
+        }
         if let Some(bootnum) = &state.efi_boot_num {
             println!("  - Clear BootNext if it still points to Boot{bootnum}");
             println!("  - Delete UEFI entry Boot{bootnum}");
@@ -587,13 +630,21 @@ fn cmd_undo(state_store: StateStore, yes: bool, json: bool) -> Result<(), Box<dy
         }
     }
 
-    let strategy = EfiBootNextStrategy::new(state_store);
+    let mode = state.mode;
+    let strategy = build_strategy(mode, state_store);
     strategy.undo(&state)?;
 
     if json {
         println!("{}", serde_json::json!({ "undone": true }));
     } else {
-        println!("Undo complete — UEFI entry, BootNext (if matching), staged files, and manifest removed.");
+        match mode {
+            BootMode::Guided => println!(
+                "Undo complete — UEFI entry, BootNext (if matching), staged files, and manifest removed."
+            ),
+            BootMode::Kexec => println!(
+                "Undo complete — kexec buffer unloaded, temporary files removed, and manifest removed."
+            ),
+        }
     }
     Ok(())
 }
@@ -605,27 +656,51 @@ fn print_plan(plan: &ExecutionPlan) {
         if plan.dry_run { " — DRY RUN" } else { "" }
     );
     println!("Source image:   {}", plan.image_path);
-    if let (Some(root), Some(fs)) = (&plan.staging_root, &plan.staging_fstype) {
-        println!("Staging mount:  {root} ({fs})");
-    }
-    if let Some(dir) = &plan.staging_dir {
-        println!("Staging dir:    {dir}");
-    }
-    if let (Some(req), Some(avail)) = (plan.staging_space_required_bytes, plan.staging_space_available_bytes) {
-        println!(
-            "Disk space:     {:.2} GiB required (incl. 64 MiB headroom) / {:.2} GiB available",
-            gib(req),
-            gib(avail)
-        );
-    }
-    if let (Some(disk), Some(part)) = (&plan.efi_disk, plan.efi_part_number) {
-        println!("EFI target:     {disk} partition {part}");
-    }
-    if let Some(loader) = &plan.efi_loader_path {
-        println!("EFI loader:     {loader}");
-    }
-    if let Some(label) = &plan.efi_label {
-        println!("EFI label:      {label}");
+    match plan.mode {
+        BootMode::Guided => {
+            if let (Some(root), Some(fs)) = (&plan.staging_root, &plan.staging_fstype) {
+                println!("Staging mount:  {root} ({fs})");
+            }
+            if let Some(dir) = &plan.staging_dir {
+                println!("Staging dir:    {dir}");
+            }
+            if let (Some(req), Some(avail)) =
+                (plan.staging_space_required_bytes, plan.staging_space_available_bytes)
+            {
+                println!(
+                    "Disk space:     {:.2} GiB required (incl. 64 MiB headroom) / {:.2} GiB available",
+                    gib(req),
+                    gib(avail)
+                );
+            }
+            if let (Some(disk), Some(part)) = (&plan.efi_disk, plan.efi_part_number) {
+                println!("EFI target:     {disk} partition {part}");
+            }
+            if let Some(loader) = &plan.efi_loader_path {
+                println!("EFI loader:     {loader}");
+            }
+            if let Some(label) = &plan.efi_label {
+                println!("EFI label:      {label}");
+            }
+        }
+        BootMode::Kexec => {
+            if let Some(fs) = &plan.staging_fstype {
+                println!("ISO filesystem: {fs}");
+            }
+            if let Some(dir) = &plan.staging_dir {
+                println!("Temp workdir:   {dir} (kernel + initrd only)");
+            }
+            if let Some(req) = plan.staging_space_required_bytes {
+                let avail_str = plan
+                    .staging_space_available_bytes
+                    .map(|a| format!("{:.2} GiB available", gib(a)))
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "Temp space:     {:.1} MiB required (incl. 32 MiB headroom) / {avail_str}",
+                    mib(req)
+                );
+            }
+        }
     }
     println!("Cmdline:        {}", plan.cmdline);
 
@@ -636,9 +711,20 @@ fn print_plan(plan: &ExecutionPlan) {
         }
     }
 
-    println!("\nFiles to stage ({}):", plan.staged_entries.len());
+    let files_header = match plan.mode {
+        BootMode::Guided => "Files to stage",
+        BootMode::Kexec => "Boot files to extract",
+    };
+    println!("\n{files_header} ({}):", plan.staged_entries.len());
     for entry in &plan.staged_entries {
-        println!("  - {} ({:.2} GiB)", entry.dest_relative, gib(entry.size_bytes));
+        match plan.mode {
+            BootMode::Guided => {
+                println!("  - {} ({:.2} GiB)", entry.dest_relative, gib(entry.size_bytes));
+            }
+            BootMode::Kexec => {
+                println!("  - {} ({:.1} MiB)", entry.dest_relative, mib(entry.size_bytes));
+            }
+        }
     }
 
     println!("\nSteps:");
@@ -686,13 +772,13 @@ fn gib(bytes: u64) -> f64 {
 
 fn print_help() {
     println!(
-        "ramboot {} — USB-less OS installer toolkit (M2 Guided BootNext)\n\
+        "ramboot {} — USB-less OS installer toolkit (M3 Guided + kexec)\n\
          \n\
          USAGE:\n\
            ramboot doctor [--json]\n\
            ramboot inspect <iso-or-dir> [--verbose] [--json]\n\
-           ramboot plan <iso-or-dir> --mode guided --staging <path> [--keep-rescue] [--state <path>] [--json]\n\
-           ramboot prepare <iso-or-dir> --mode guided --staging <path> [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]\n\
+           ramboot plan <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--keep-rescue] [--state <path>] [--json]\n\
+           ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]\n\
            ramboot status [--verify] [--state <path>] [--json]\n\
            ramboot undo [--yes] [--state <path>] [--json]\n\
            ramboot help\n\
@@ -700,8 +786,9 @@ fn print_help() {
          \n\
          NOTES:\n\
            - Guided mode uses `efibootmgr --create-only` + one-shot `BootNext` (never edits BootOrder).\n\
+           - kexec mode extracts only kernel + initrd into `{DEFAULT_KEXEC_WORKDIR}/ramboot/<slug>` and runs `kexec -l` (never reboots automatically).\n\
            - Always preview first with `ramboot plan` or `ramboot prepare --dry-run`.\n\
-           - `kexec` mode (M3) and the interactive TUI wizard (M4) come next.",
+           - The interactive `ratatui` TUI wizard and rescue/cleanup helpers follow in M4.",
         env!("CARGO_PKG_VERSION")
     );
 }

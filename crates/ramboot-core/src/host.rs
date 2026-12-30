@@ -71,6 +71,8 @@ pub struct StagingTarget {
     pub input_path: String,
     pub mount_root: String,
     pub source: String,
+    #[serde(default)]
+    pub btrfs_subvol: Option<String>,
     pub fstype: String,
     pub uuid: Option<String>,
     pub partuuid: Option<String>,
@@ -465,20 +467,58 @@ struct FindmntEntry {
     partuuid: Option<String>,
 }
 
-pub fn parse_findmnt_json(text: &str) -> Result<Option<(String, String, String, Option<String>, Option<String>)>> {
+pub fn parse_findmnt_source_and_subvol(raw_source: &str) -> (String, Option<String>) {
+    if let Some((dev, rest)) = raw_source.split_once('[') {
+        let subvol = rest
+            .trim_end_matches(']')
+            .trim()
+            .to_string();
+        let subvol = if subvol.is_empty() || subvol == "/" {
+            None
+        } else if subvol.starts_with('/') {
+            Some(subvol)
+        } else {
+            Some(format!("/{subvol}"))
+        };
+        (dev.to_string(), subvol)
+    } else {
+        (raw_source.to_string(), None)
+    }
+}
+
+pub fn iso_fs_relative_path(
+    iso_canonical: &Path,
+    mount_root: &Path,
+    btrfs_subvol: Option<&str>,
+) -> Result<String> {
+    let rel = iso_canonical.strip_prefix(mount_root).map_err(|_| {
+        RambootError::ParseError(format!(
+            "ISO path `{}` is not under mount root `{}`",
+            iso_canonical.display(),
+            mount_root.display()
+        ))
+    })?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let rel_trimmed = rel_str.trim_start_matches('/');
+    let path = match btrfs_subvol {
+        Some(subvol) if !subvol.trim_matches('/').is_empty() => {
+            format!("/{}/{rel_trimmed}", subvol.trim_matches('/'))
+        }
+        _ => format!("/{rel_trimmed}"),
+    };
+    Ok(path)
+}
+
+pub fn parse_findmnt_json(
+    text: &str,
+) -> Result<Option<(String, String, Option<String>, String, Option<String>, Option<String>)>> {
     let parsed: FindmntOutput = serde_json::from_str(text)
         .map_err(|e| RambootError::ParseError(format!("findmnt JSON parse error: {e}")))?;
     let Some(fs) = parsed.filesystems.into_iter().next() else {
         return Ok(None);
     };
-    // Strip optional Btrfs subvolume suffix like `/dev/nvme0n1p3[/@]`.
-    let source = fs
-        .source
-        .split('[')
-        .next()
-        .unwrap_or(&fs.source)
-        .to_string();
-    Ok(Some((fs.target, source, fs.fstype, fs.uuid, fs.partuuid)))
+    let (source, btrfs_subvol) = parse_findmnt_source_and_subvol(&fs.source);
+    Ok(Some((fs.target, source, btrfs_subvol, fs.fstype, fs.uuid, fs.partuuid)))
 }
 
 pub fn parse_partition_device(
@@ -580,7 +620,7 @@ pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<Stagin
             message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    let (mount_root, source, fstype, uuid, partuuid) =
+    let (mount_root, source, btrfs_subvol, fstype, uuid, partuuid) =
         parse_findmnt_json(&String::from_utf8_lossy(&output.stdout))?.ok_or_else(|| {
             RambootError::ParseError(format!(
                 "could not resolve mount point for `{}`",
@@ -605,6 +645,7 @@ pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<Stagin
         input_path: canonical.to_string_lossy().to_string(),
         mount_root,
         source,
+        btrfs_subvol,
         fstype,
         uuid,
         partuuid,
@@ -612,6 +653,28 @@ pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<Stagin
         part_number,
         available_bytes,
     })
+}
+
+pub fn probe_kexec_loaded() -> Option<bool> {
+    let raw = fs::read_to_string("/sys/kernel/kexec_loaded").ok()?;
+    match raw.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn probe_iso_label(iso_path: &Path) -> Option<String> {
+    let output = Command::new("blkid")
+        .args(["-o", "value", "-s", "LABEL"])
+        .arg(iso_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let label = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!label.is_empty()).then_some(label)
 }
 
 #[cfg(test)]
@@ -732,12 +795,45 @@ mod tests {
                 "partuuid": "efgh-5678"
             }]
         }"#;
-        let (target, source, fstype, uuid, partuuid) = parse_findmnt_json(sample).unwrap().unwrap();
+        let (target, source, subvol, fstype, uuid, partuuid) =
+            parse_findmnt_json(sample).unwrap().unwrap();
         assert_eq!(target, "/");
         assert_eq!(source, "/dev/nvme0n1p3");
+        assert_eq!(subvol.as_deref(), Some("/@"));
         assert_eq!(fstype, "btrfs");
         assert_eq!(uuid.as_deref(), Some("abcd-1234"));
         assert_eq!(partuuid.as_deref(), Some("efgh-5678"));
+    }
+
+    #[test]
+    fn computes_iso_fs_relative_path_with_btrfs_subvol() {
+        assert_eq!(
+            iso_fs_relative_path(
+                Path::new("/home/therabitt/Downloads/ubuntu.iso"),
+                Path::new("/home"),
+                Some("/@home")
+            )
+            .unwrap(),
+            "/@home/therabitt/Downloads/ubuntu.iso"
+        );
+        assert_eq!(
+            iso_fs_relative_path(
+                Path::new("/home/therabitt/Downloads/arch.iso"),
+                Path::new("/"),
+                Some("/@")
+            )
+            .unwrap(),
+            "/@/home/therabitt/Downloads/arch.iso"
+        );
+        assert_eq!(
+            iso_fs_relative_path(
+                Path::new("/mnt/data/debian.iso"),
+                Path::new("/mnt/data"),
+                None
+            )
+            .unwrap(),
+            "/debian.iso"
+        );
     }
 
     #[test]

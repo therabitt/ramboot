@@ -742,7 +742,7 @@ pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf> {
 }
 
 /// Ensures `staging_dir` is strictly `<staging_root>/ramboot/<slug>` (never deletes root or `/boot`).
-fn validate_staging_containment(staging_root: &Path, staging_dir: &Path) -> Result<()> {
+pub(crate) fn validate_staging_containment(staging_root: &Path, staging_dir: &Path) -> Result<()> {
     let rel = staging_dir.strip_prefix(staging_root).map_err(|_| {
         RambootError::UnsafePath(format!(
             "staging dir `{}` is not inside staging root `{}`",
@@ -897,7 +897,7 @@ pub fn parse_bootnext(output: &str) -> Option<String> {
     None
 }
 
-fn remove_owned_files(staging_dir: &Path, files: &[PathBuf]) {
+pub(crate) fn remove_owned_files(staging_dir: &Path, files: &[PathBuf]) {
     let mut parent_dirs = BTreeSet::new();
     for file in files {
         if !file.starts_with(staging_dir) {
@@ -1169,6 +1169,7 @@ mod tests {
             input_path: stage_root.to_string_lossy().to_string(),
             mount_root: stage_root.to_string_lossy().to_string(),
             source: "/dev/nvme0n1p1".into(),
+            btrfs_subvol: None,
             fstype: "vfat".into(),
             uuid: Some("1234-ABCD".into()),
             partuuid: None,
@@ -1242,6 +1243,7 @@ mod tests {
             input_path: stage_root.to_string_lossy().to_string(),
             mount_root: stage_root.to_string_lossy().to_string(),
             source: "/dev/nvme0n1p1".into(),
+            btrfs_subvol: None,
             fstype: "vfat".into(),
             uuid: Some("1234-ABCD".into()),
             partuuid: None,
@@ -1289,6 +1291,7 @@ mod tests {
             input_path: stage_root.to_string_lossy().to_string(),
             mount_root: stage_root.to_string_lossy().to_string(),
             source: "/dev/nvme0n1p1".into(),
+            btrfs_subvol: None,
             fstype: "vfat".into(),
             uuid: Some("1234-ABCD".into()),
             partuuid: None,
