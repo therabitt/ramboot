@@ -414,12 +414,8 @@ fn normalize_mountpoints(
 fn collect_partitions(node: LsblkNode, parent_name: Option<&str>, out: &mut Vec<PartitionInfo>) {
     let current_name = node.name.clone();
     if node.kind.as_deref() == Some("part") {
-        let path = node
-            .path
-            .unwrap_or_else(|| format!("/dev/{}", node.name));
-        let pkname = node
-            .pkname
-            .or_else(|| parent_name.map(|s| s.to_string()));
+        let path = node.path.unwrap_or_else(|| format!("/dev/{}", node.name));
+        let pkname = node.pkname.or_else(|| parent_name.map(|s| s.to_string()));
         let (mount_point, mount_points) = normalize_mountpoints(node.mountpoint, node.mountpoints);
         out.push(PartitionInfo {
             name: node.name,
@@ -469,10 +465,7 @@ struct FindmntEntry {
 
 pub fn parse_findmnt_source_and_subvol(raw_source: &str) -> (String, Option<String>) {
     if let Some((dev, rest)) = raw_source.split_once('[') {
-        let subvol = rest
-            .trim_end_matches(']')
-            .trim()
-            .to_string();
+        let subvol = rest.trim_end_matches(']').trim().to_string();
         let subvol = if subvol.is_empty() || subvol == "/" {
             None
         } else if subvol.starts_with('/') {
@@ -555,7 +548,9 @@ pub fn parse_partition_device(
         return None;
     }
 
-    let digit_start = trimmed.rfind(|c: char| !c.is_ascii_digit()).map(|i| i + 1)?;
+    let digit_start = trimmed
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)?;
     if digit_start == 0 || digit_start >= trimmed.len() {
         return None;
     }
@@ -594,8 +589,9 @@ pub fn parse_df_available_bytes(output: &str) -> Result<u64> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RambootError::ParseError("missing size row in `df` output".into()))?;
-    line.parse::<u64>()
-        .map_err(|e| RambootError::ParseError(format!("invalid `df` available bytes `{line}`: {e}")))
+    line.parse::<u64>().map_err(|e| {
+        RambootError::ParseError(format!("invalid `df` available bytes `{line}`: {e}"))
+    })
 }
 
 pub fn available_space_bytes(path: &Path) -> Result<u64> {
@@ -622,7 +618,13 @@ pub fn resolve_staging_target(path: &Path, host: &HostSnapshot) -> Result<Stagin
     }
     let canonical = fs::canonicalize(path)?;
     let output = Command::new("findmnt")
-        .args(["-n", "-J", "-o", "TARGET,SOURCE,FSTYPE,UUID,PARTUUID", "--target"])
+        .args([
+            "-n",
+            "-J",
+            "-o",
+            "TARGET,SOURCE,FSTYPE,UUID,PARTUUID",
+            "--target",
+        ])
         .arg(&canonical)
         .output()
         .map_err(|_| RambootError::MissingTool {

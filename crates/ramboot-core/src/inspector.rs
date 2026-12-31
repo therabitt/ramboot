@@ -155,7 +155,11 @@ impl ImageInspector for IsoInspector {
             Self::read_iso_entries(path)?
         };
 
-        describe_entries(path.to_string_lossy().to_string(), image_size_bytes, &entries)
+        describe_entries(
+            path.to_string_lossy().to_string(),
+            image_size_bytes,
+            &entries,
+        )
     }
 }
 
@@ -305,16 +309,12 @@ pub fn describe_entries(
         } else if !ubuntu_payloads.is_empty() {
             let kernel_entry = find_exact("casper/vmlinuz").or_else(|| {
                 find_matching(&|p| {
-                    p.starts_with("casper/vmlinuz")
-                        && !p.ends_with(".sig")
-                        && !p.ends_with(".asc")
+                    p.starts_with("casper/vmlinuz") && !p.ends_with(".sig") && !p.ends_with(".asc")
                 })
             });
             let initrd_entry = find_exact("casper/initrd").or_else(|| {
                 find_matching(&|p| {
-                    p.starts_with("casper/initrd")
-                        && !p.ends_with(".sig")
-                        && !p.ends_with(".asc")
+                    p.starts_with("casper/initrd") && !p.ends_with(".sig") && !p.ends_with(".asc")
                 })
             });
             let primary = pick_primary_payload(
@@ -570,7 +570,8 @@ dr-xr-xr-x  2 0 0         0 Dec 01 12:00 arch/boot/x86_64
                 is_dir: false,
             },
         ];
-        let desc = describe_entries("ubuntu-25.10.iso".into(), 5 * GIB + 300 * MIB, &entries).unwrap();
+        let desc =
+            describe_entries("ubuntu-25.10.iso".into(), 5 * GIB + 300 * MIB, &entries).unwrap();
         assert_eq!(desc.distro, DistroFamily::Ubuntu);
         assert_eq!(desc.rootfs_path, "casper/minimal.squashfs");
         assert_eq!(desc.payload_files.len(), 3);

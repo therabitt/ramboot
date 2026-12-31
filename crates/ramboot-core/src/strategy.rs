@@ -104,11 +104,7 @@ pub trait BootStrategy {
     fn mode(&self) -> BootMode;
     fn check(&self, host: &HostSnapshot, image: &ImageDescriptor) -> CompatibilityStatus;
     fn plan(&self, host: &HostSnapshot, request: &PlanRequest) -> Result<ExecutionPlan>;
-    fn apply(
-        &self,
-        plan: &ExecutionPlan,
-        progress: &mut dyn ProgressSink,
-    ) -> Result<AppliedState>;
+    fn apply(&self, plan: &ExecutionPlan, progress: &mut dyn ProgressSink) -> Result<AppliedState>;
     fn verify(&self, state: &AppliedState) -> Result<VerificationReport>;
     fn undo(&self, state: &AppliedState) -> Result<()>;
 }

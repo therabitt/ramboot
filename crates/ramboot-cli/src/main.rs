@@ -55,7 +55,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "doctor" => {
             let opts = parse_args(rest, &["--json"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `doctor`", opts.positionals[0]).into());
+                return Err(
+                    format!("unexpected argument `{}` for `doctor`", opts.positionals[0]).into(),
+                );
             }
             cmd_doctor(opts.has("--json"))
         }
@@ -94,10 +96,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .value("--efi")
                         .map(PathBuf::from)
                         .ok_or("missing required `--efi <path>` argument for `--mode ipxe`")?;
-                    let staging = opts
-                        .value("--staging")
-                        .map(PathBuf::from)
-                        .ok_or("missing required `--staging <esp-mount>` argument for `--mode ipxe`")?;
+                    let staging = opts.value("--staging").map(PathBuf::from).ok_or(
+                        "missing required `--staging <esp-mount>` argument for `--mode ipxe`",
+                    )?;
                     cmd_plan_ipxe(
                         efi,
                         staging,
@@ -111,11 +112,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("usage: `ramboot plan <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--keep-rescue] [--state <path>] [--json]`".into());
                     }
                     let staging = match mode {
-                        BootMode::Guided => Some(
-                            opts.value("--staging")
-                                .map(PathBuf::from)
-                                .ok_or("missing required `--staging <path>` argument for `--mode guided`")?,
-                        ),
+                        BootMode::Guided => {
+                            Some(opts.value("--staging").map(PathBuf::from).ok_or(
+                                "missing required `--staging <path>` argument for `--mode guided`",
+                            )?)
+                        }
                         BootMode::Kexec => opts.value("--workdir").map(PathBuf::from),
                         BootMode::Ipxe => unreachable!(),
                     };
@@ -156,10 +157,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .value("--efi")
                         .map(PathBuf::from)
                         .ok_or("missing required `--efi <path>` argument for `--mode ipxe`")?;
-                    let staging = opts
-                        .value("--staging")
-                        .map(PathBuf::from)
-                        .ok_or("missing required `--staging <esp-mount>` argument for `--mode ipxe`")?;
+                    let staging = opts.value("--staging").map(PathBuf::from).ok_or(
+                        "missing required `--staging <esp-mount>` argument for `--mode ipxe`",
+                    )?;
                     cmd_prepare_ipxe(
                         efi,
                         staging,
@@ -175,11 +175,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("usage: `ramboot prepare <iso-or-dir> --mode <guided|kexec> [--staging <path> | --workdir <path>] [--dry-run] [--keep-rescue] [--yes] [--state <path>] [--json]`".into());
                     }
                     let staging = match mode {
-                        BootMode::Guided => Some(
-                            opts.value("--staging")
-                                .map(PathBuf::from)
-                                .ok_or("missing required `--staging <path>` argument for `--mode guided`")?,
-                        ),
+                        BootMode::Guided => {
+                            Some(opts.value("--staging").map(PathBuf::from).ok_or(
+                                "missing required `--staging <path>` argument for `--mode guided`",
+                            )?)
+                        }
                         BootMode::Kexec => opts.value("--workdir").map(PathBuf::from),
                         BootMode::Ipxe => unreachable!(),
                     };
@@ -199,7 +199,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "status" => {
             let opts = parse_args(rest, &["--json", "--verify", "--state"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `status`", opts.positionals[0]).into());
+                return Err(
+                    format!("unexpected argument `{}` for `status`", opts.positionals[0]).into(),
+                );
             }
             let state_store = make_state_store(opts.value("--state"));
             cmd_status(state_store, opts.has("--verify"), opts.has("--json"))
@@ -207,7 +209,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "undo" | "cancel" => {
             let opts = parse_args(rest, &["--json", "--yes", "--state"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `{command}`", opts.positionals[0]).into());
+                return Err(format!(
+                    "unexpected argument `{}` for `{command}`",
+                    opts.positionals[0]
+                )
+                .into());
             }
             let state_store = make_state_store(opts.value("--state"));
             cmd_undo(state_store, opts.has("--yes"), opts.has("--json"))
@@ -215,7 +221,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "cleanup" => {
             let opts = parse_args(rest, &["--json", "--yes", "--force", "--state"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `cleanup`", opts.positionals[0]).into());
+                return Err(format!(
+                    "unexpected argument `{}` for `cleanup`",
+                    opts.positionals[0]
+                )
+                .into());
             }
             let state_store = make_state_store(opts.value("--state"));
             cmd_cleanup(
@@ -228,7 +238,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "tui" => {
             let opts = parse_args(rest, &["--state"])?;
             if !opts.positionals.is_empty() {
-                return Err(format!("unexpected argument `{}` for `tui`", opts.positionals[0]).into());
+                return Err(
+                    format!("unexpected argument `{}` for `tui`", opts.positionals[0]).into(),
+                );
             }
             let state_store = make_state_store(opts.value("--state"));
             tui::run_tui(state_store)
@@ -284,7 +296,9 @@ fn parse_args(args: &[String], allowed: &[&str]) -> Result<ParsedArgs, Box<dyn s
         }
         if token.starts_with('-') {
             if !allowed.contains(&token.as_str()) {
-                return Err(format!("unknown flag `{token}` (run `ramboot help` for usage)").into());
+                return Err(
+                    format!("unknown flag `{token}` (run `ramboot help` for usage)").into(),
+                );
             }
             if value_flags.contains(&token.as_str()) {
                 let Some(val) = args.get(i + 1) else {
@@ -310,7 +324,9 @@ fn parse_mode(raw: &str) -> Result<BootMode, Box<dyn std::error::Error>> {
         "guided" => Ok(BootMode::Guided),
         "kexec" => Ok(BootMode::Kexec),
         "ipxe" | "netboot" => Ok(BootMode::Ipxe),
-        other => Err(format!("unknown mode `{other}` (expected `guided`, `kexec`, or `ipxe`)").into()),
+        other => {
+            Err(format!("unknown mode `{other}` (expected `guided`, `kexec`, or `ipxe`)").into())
+        }
     }
 }
 
@@ -438,11 +454,19 @@ fn cmd_inspect(path: PathBuf, verbose: bool, json: bool) -> Result<(), Box<dyn s
             gib(img.rootfs_size_bytes)
         );
         for layer in &img.payload_files {
-            println!("                - {} ({:.2} GiB)", layer.path, gib(layer.size_bytes));
+            println!(
+                "                - {} ({:.2} GiB)",
+                layer.path,
+                gib(layer.size_bytes)
+            );
         }
     } else {
         let mut by_size: Vec<_> = img.payload_files.iter().collect();
-        by_size.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.path.cmp(&b.path)));
+        by_size.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let shown = 3;
         println!(
             "Rootfs layers:  {} files ({:.2} GiB total)",
@@ -450,7 +474,11 @@ fn cmd_inspect(path: PathBuf, verbose: bool, json: bool) -> Result<(), Box<dyn s
             gib(img.rootfs_size_bytes)
         );
         for layer in by_size.iter().take(shown) {
-            println!("                - {} ({:.2} GiB)", layer.path, gib(layer.size_bytes));
+            println!(
+                "                - {} ({:.2} GiB)",
+                layer.path,
+                gib(layer.size_bytes)
+            );
         }
         println!(
             "                ... and {} smaller layer(s) (use `--verbose` or `--json` to list all)",
@@ -592,20 +620,24 @@ fn execute_prepared_plan(
     yes: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-
     if dry_run {
         if json {
             println!("{}", serde_json::to_string_pretty(&plan)?);
         } else {
             print_plan(&plan);
-            println!("\nDry run complete — zero files, kexec buffers, or UEFI variables were modified.");
+            println!(
+                "\nDry run complete — zero files, kexec buffers, or UEFI variables were modified."
+            );
         }
         return Ok(());
     }
 
     if !yes {
         if json {
-            return Err("refusing interactive confirmation with `--json`; pass `--yes` or `--dry-run`".into());
+            return Err(
+                "refusing interactive confirmation with `--json`; pass `--yes` or `--dry-run`"
+                    .into(),
+            );
         }
         print_plan(&plan);
         if !confirm_action("Type 'yes' to apply this plan")? {
@@ -676,12 +708,19 @@ fn execute_prepared_plan(
     Ok(())
 }
 
-fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_status(
+    state_store: StateStore,
+    verify: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let Some(state) = state_store.load()? else {
         if json {
             println!("{}", serde_json::json!({ "active": false }));
         } else {
-            println!("No active ramboot state found at `{}`.", state_store.path().display());
+            println!(
+                "No active ramboot state found at `{}`.",
+                state_store.path().display()
+            );
         }
         return Ok(());
     };
@@ -724,7 +763,10 @@ fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), B
     }
 
     if let Some(report) = verification {
-        println!("\nVerification ({}):", if report.ok { "OK" } else { "FAILED" });
+        println!(
+            "\nVerification ({}):",
+            if report.ok { "OK" } else { "FAILED" }
+        );
         for line in &report.details {
             println!("  {line}");
         }
@@ -735,12 +777,22 @@ fn cmd_status(state_store: StateStore, verify: bool, json: bool) -> Result<(), B
     Ok(())
 }
 
-fn cmd_undo(state_store: StateStore, yes: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_undo(
+    state_store: StateStore,
+    yes: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let Some(state) = state_store.load()? else {
         if json {
-            println!("{}", serde_json::json!({ "undone": false, "reason": "no active state" }));
+            println!(
+                "{}",
+                serde_json::json!({ "undone": false, "reason": "no active state" })
+            );
         } else {
-            println!("No active ramboot state found at `{}` — nothing to undo.", state_store.path().display());
+            println!(
+                "No active ramboot state found at `{}` — nothing to undo.",
+                state_store.path().display()
+            );
         }
         return Ok(());
     };
@@ -804,7 +856,10 @@ fn cmd_cleanup(
 
     if nothing_found {
         if json {
-            println!("{}", serde_json::json!({ "cleaned": false, "reason": "nothing to clean up" }));
+            println!(
+                "{}",
+                serde_json::json!({ "cleaned": false, "reason": "nothing to clean up" })
+            );
         } else {
             println!("No active state, staged ESP manifests, or orphan ramboot EFI entries found.");
         }
@@ -836,7 +891,11 @@ fn cmd_cleanup(
                 "  - Active manifest `{}` ({}{})",
                 active.manifest_path,
                 active.state.mode.label(),
-                if active.state.keep_rescue { ", rescue-marked" } else { "" }
+                if active.state.keep_rescue {
+                    ", rescue-marked"
+                } else {
+                    ""
+                }
             );
         }
         for m in &discovery.staged_manifests {
@@ -844,7 +903,11 @@ fn cmd_cleanup(
                 "  - Discovered staged manifest `{}` ({}{})",
                 m.manifest_path,
                 m.state.mode.label(),
-                if m.state.keep_rescue { ", rescue-marked" } else { "" }
+                if m.state.keep_rescue {
+                    ", rescue-marked"
+                } else {
+                    ""
+                }
             );
         }
         for e in &discovery.orphan_efi_entries {
@@ -904,9 +967,10 @@ fn print_plan(plan: &ExecutionPlan) {
             if let Some(dir) = &plan.staging_dir {
                 println!("Staging dir:    {dir}");
             }
-            if let (Some(req), Some(avail)) =
-                (plan.staging_space_required_bytes, plan.staging_space_available_bytes)
-            {
+            if let (Some(req), Some(avail)) = (
+                plan.staging_space_required_bytes,
+                plan.staging_space_available_bytes,
+            ) {
                 let headroom_label = if plan.mode == BootMode::Ipxe {
                     "16 MiB"
                 } else {
@@ -974,10 +1038,18 @@ fn print_plan(plan: &ExecutionPlan) {
     for entry in &plan.staged_entries {
         match plan.mode {
             BootMode::Guided => {
-                println!("  - {} ({:.2} GiB)", entry.dest_relative, gib(entry.size_bytes));
+                println!(
+                    "  - {} ({:.2} GiB)",
+                    entry.dest_relative,
+                    gib(entry.size_bytes)
+                );
             }
             BootMode::Kexec | BootMode::Ipxe => {
-                println!("  - {} ({:.2} MiB)", entry.dest_relative, mib(entry.size_bytes));
+                println!(
+                    "  - {} ({:.2} MiB)",
+                    entry.dest_relative,
+                    mib(entry.size_bytes)
+                );
             }
         }
     }

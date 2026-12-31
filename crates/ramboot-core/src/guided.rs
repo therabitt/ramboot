@@ -12,9 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{RambootError, Result};
-use crate::host::{
-    HostSnapshot, StagingTarget, is_fat_filesystem, resolve_staging_target,
-};
+use crate::host::{HostSnapshot, StagingTarget, is_fat_filesystem, resolve_staging_target};
 use crate::inspector::{DistroFamily, ImageDescriptor};
 use crate::preflight::{CheckSeverity, PreflightChecker};
 use crate::sha256::sha256_file;
@@ -49,12 +47,14 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput> {
-        let output = Command::new(program).args(args).output().map_err(|e| {
-            RambootError::CommandFailed {
-                command: format!("{program} {}", args.join(" ")),
-                message: e.to_string(),
-            }
-        })?;
+        let output =
+            Command::new(program)
+                .args(args)
+                .output()
+                .map_err(|e| RambootError::CommandFailed {
+                    command: format!("{program} {}", args.join(" ")),
+                    message: e.to_string(),
+                })?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -166,8 +166,10 @@ impl<R: CommandRunner> EfiBootNextStrategy<R> {
         let kernel_rel = validate_safe_relative_path(&request.image.kernel_path)?;
         let initrd_rel = validate_safe_relative_path(&request.image.initrd_path)?;
 
-        let efi_loader_path = to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(slug).join(&kernel_rel));
-        let efi_initrd_path = to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(slug).join(&initrd_rel));
+        let efi_loader_path =
+            to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(slug).join(&kernel_rel));
+        let efi_initrd_path =
+            to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(slug).join(&initrd_rel));
         let efi_label = format!("ramboot ({})", short_distro_name(request.image.distro));
 
         let cmdline = build_efi_cmdline(
@@ -178,7 +180,10 @@ impl<R: CommandRunner> EfiBootNextStrategy<R> {
         )?;
 
         if target.uuid.is_none()
-            && matches!(request.image.distro, DistroFamily::Ubuntu | DistroFamily::Debian)
+            && matches!(
+                request.image.distro,
+                DistroFamily::Ubuntu | DistroFamily::Debian
+            )
         {
             warnings.push(
                 "Staging partition UUID could not be resolved; live-boot/casper will search block devices for live-media-path."
@@ -284,20 +289,20 @@ impl<R: CommandRunner> EfiBootNextStrategy<R> {
         staging_dir: &Path,
         created_files: &[PathBuf],
         created_bootnum: Option<&str>,
+        expected_label: &str,
         armed_bootnext: bool,
     ) {
-        if armed_bootnext
-            && let Some(bootnum) = created_bootnum
+        if let Some(bootnum) = created_bootnum
             && let Ok(out) = self.runner.run("efibootmgr", &[])
             && out.success
-            && parse_bootnext(&out.stdout).as_deref() == Some(bootnum)
+            && parse_boot_entries(&out.stdout).contains(&bootnum.to_ascii_uppercase())
+            && parse_boot_entry_label(&out.stdout, bootnum).as_deref() == Some(expected_label)
         {
-            let _ = self
-                .runner
-                .run("efibootmgr", &["--delete-bootnext".to_string()]);
-        }
-
-        if let Some(bootnum) = created_bootnum {
+            if armed_bootnext && parse_bootnext(&out.stdout).as_deref() == Some(bootnum) {
+                let _ = self
+                    .runner
+                    .run("efibootmgr", &["--delete-bootnext".to_string()]);
+            }
             let _ = self.runner.run(
                 "efibootmgr",
                 &[
@@ -344,11 +349,7 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
         self.plan_with_target(host, request, &target)
     }
 
-    fn apply(
-        &self,
-        plan: &ExecutionPlan,
-        progress: &mut dyn ProgressSink,
-    ) -> Result<AppliedState> {
+    fn apply(&self, plan: &ExecutionPlan, progress: &mut dyn ProgressSink) -> Result<AppliedState> {
         if plan.dry_run {
             return Err(RambootError::InvalidState(
                 "refusing to apply a dry-run execution plan".into(),
@@ -362,12 +363,15 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             )));
         }
 
-        let staging_root = PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
-            RambootError::InvalidState("plan is missing staging_root".into())
-        })?);
-        let staging_dir = PathBuf::from(plan.staging_dir.as_deref().ok_or_else(|| {
-            RambootError::InvalidState("plan is missing staging_dir".into())
-        })?);
+        let staging_root =
+            PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
+                RambootError::InvalidState("plan is missing staging_root".into())
+            })?);
+        let staging_dir = PathBuf::from(
+            plan.staging_dir
+                .as_deref()
+                .ok_or_else(|| RambootError::InvalidState("plan is missing staging_dir".into()))?,
+        );
         let efi_disk = plan
             .efi_disk
             .as_deref()
@@ -438,7 +442,11 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 progress.on_step(
                     step_idx,
                     total_steps,
-                    &format!("Staging {} ({:.1} MiB)", entry.dest_relative, entry.size_bytes as f64 / MIB as f64),
+                    &format!(
+                        "Staging {} ({:.1} MiB)",
+                        entry.dest_relative,
+                        entry.size_bytes as f64 / MIB as f64
+                    ),
                 );
 
                 if let Some(parent) = dest.parent() {
@@ -554,12 +562,13 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             self.run_checked("efibootmgr", &create_args)?;
             let after = self.run_checked("efibootmgr", &[])?;
 
-            let bootnum = parse_created_bootnum(&before.stdout, &after.stdout).ok_or_else(|| {
-                RambootError::ParseError(
+            let bootnum =
+                parse_created_bootnum(&before.stdout, &after.stdout).ok_or_else(|| {
+                    RambootError::ParseError(
                     "could not identify newly created UEFI BootXXXX entry from `efibootmgr` output"
                         .into(),
                 )
-            })?;
+                })?;
             created_bootnum = Some(bootnum.clone());
 
             // Arm one-shot BootNext.
@@ -598,7 +607,10 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             progress.on_step(
                 step_idx,
                 total_steps,
-                &format!("Writing state manifest {}", self.state_store.path().display()),
+                &format!(
+                    "Writing state manifest {}",
+                    self.state_store.path().display()
+                ),
             );
             self.state_store.save(&state)?;
 
@@ -618,6 +630,7 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 &staging_dir,
                 &created_files,
                 created_bootnum.as_deref(),
+                efi_label,
                 armed_bootnext,
             );
             return Err(err);
@@ -694,10 +707,7 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 }
                 Ok(out) => {
                     ok = false;
-                    details.push(format!(
-                        "[FAIL] `efibootmgr` failed: {}",
-                        out.stderr.trim()
-                    ));
+                    details.push(format!("[FAIL] `efibootmgr` failed: {}", out.stderr.trim()));
                 }
                 Err(err) => {
                     ok = false;
@@ -714,11 +724,21 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             let bootnum_upper = bootnum.to_ascii_uppercase();
             let current = self.run_checked("efibootmgr", &[])?;
 
-            if parse_bootnext(&current.stdout).as_deref() == Some(bootnum_upper.as_str()) {
-                self.run_checked("efibootmgr", &["--delete-bootnext".to_string()])?;
-            }
-
             if parse_boot_entries(&current.stdout).contains(&bootnum_upper) {
+                let actual_label = parse_boot_entry_label(&current.stdout, &bootnum_upper);
+                if actual_label.as_deref() != state.efi_label.as_deref()
+                    || !state
+                        .efi_label
+                        .as_deref()
+                        .is_some_and(|label| label.starts_with("ramboot ("))
+                {
+                    return Err(RambootError::PreflightBlocked(format!(
+                        "refusing to modify Boot{bootnum_upper}: EFI entry label does not match the recorded Ramboot label"
+                    )));
+                }
+                if parse_bootnext(&current.stdout).as_deref() == Some(bootnum_upper.as_str()) {
+                    self.run_checked("efibootmgr", &["--delete-bootnext".to_string()])?;
+                }
                 self.run_checked(
                     "efibootmgr",
                     &[
@@ -820,12 +840,8 @@ pub(crate) fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     if prefix.len() < 0x40 || prefix[0] != b'M' || prefix[1] != b'Z' {
         return false;
     }
-    let e_lfanew = u32::from_le_bytes([
-        prefix[0x3c],
-        prefix[0x3d],
-        prefix[0x3e],
-        prefix[0x3f],
-    ]) as u64;
+    let e_lfanew =
+        u32::from_le_bytes([prefix[0x3c], prefix[0x3d], prefix[0x3e], prefix[0x3f]]) as u64;
     if e_lfanew < 0x40 {
         return false;
     }
@@ -847,6 +863,19 @@ pub(crate) fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     }
 
     let coff = &pe_and_coff[4..24];
+    let machine = u16::from_le_bytes([coff[0], coff[1]]);
+    let expected_machine = if cfg!(target_arch = "x86_64") {
+        0x8664
+    } else if cfg!(target_arch = "x86") {
+        0x014c
+    } else if cfg!(target_arch = "aarch64") {
+        0xAA64
+    } else {
+        return false;
+    };
+    if machine != expected_machine {
+        return false;
+    }
     let num_sections = u16::from_le_bytes([coff[2], coff[3]]) as u64;
     let size_of_optional_header = u16::from_le_bytes([coff[16], coff[17]]) as u64;
     if num_sections == 0 || size_of_optional_header < MIN_PE32_OPT_LEN {
@@ -934,7 +963,9 @@ pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf> {
         }
     }
     if clean.as_os_str().is_empty() {
-        return Err(RambootError::UnsafePath(format!("empty relative path `{raw}`")));
+        return Err(RambootError::UnsafePath(format!(
+            "empty relative path `{raw}`"
+        )));
     }
     Ok(clean)
 }
@@ -1005,10 +1036,14 @@ pub fn build_efi_cmdline(
                     "Arch Linux (archiso) Guided mode requires a staging filesystem UUID".into(),
                 )
             })?;
-            format!("archisobasedir={RAMBOOT_DIR_NAME}/{slug}/arch archisodevice=/dev/disk/by-uuid/{uuid} copytoram")
+            format!(
+                "archisobasedir={RAMBOOT_DIR_NAME}/{slug}/arch archisodevice=/dev/disk/by-uuid/{uuid} copytoram"
+            )
         }
         DistroFamily::Ubuntu => {
-            format!("boot=casper toram live-media-path={RAMBOOT_DIR_NAME}/{slug}/casper ignore_uuid")
+            format!(
+                "boot=casper toram live-media-path={RAMBOOT_DIR_NAME}/{slug}/casper ignore_uuid"
+            )
         }
         DistroFamily::Debian => {
             format!("boot=live components toram live-media-path={RAMBOOT_DIR_NAME}/{slug}/live")
@@ -1023,7 +1058,9 @@ pub fn build_efi_cmdline(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("squashfs.img");
-            format!("root=live:UUID={uuid} rd.live.dir={RAMBOOT_DIR_NAME}/{slug}/LiveOS rd.live.squashimg={squashimg} rd.live.ram=1")
+            format!(
+                "root=live:UUID={uuid} rd.live.dir={RAMBOOT_DIR_NAME}/{slug}/LiveOS rd.live.squashimg={squashimg} rd.live.ram=1"
+            )
         }
     };
     Ok(format!("{base} initrd={efi_initrd_path}"))
@@ -1057,6 +1094,39 @@ pub(crate) fn to_efi_path(path: &Path) -> String {
         s.insert(0, '\\');
     }
     s
+}
+
+/// Returns the description associated with a specific UEFI boot number.
+pub fn parse_boot_entry_label(output: &str, bootnum: &str) -> Option<String> {
+    if bootnum.len() != 4 || !bootnum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let wanted = bootnum.to_ascii_uppercase();
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("Boot")?;
+        if rest.len() < 6 || !rest[..4].eq_ignore_ascii_case(&wanted) {
+            return None;
+        }
+        let separator = rest.as_bytes()[4];
+        if separator != b'*' && separator != b' ' {
+            return None;
+        }
+        let description = rest[5..].trim();
+        let description = description
+            .split_once('\t')
+            .map_or(description, |(label, _)| label)
+            .split_once(" HD(")
+            .map_or_else(
+                || {
+                    description
+                        .split_once(" File(")
+                        .map_or(description, |(label, _)| label)
+                },
+                |(label, _)| label,
+            )
+            .trim();
+        (!description.is_empty()).then(|| description.to_string())
+    })
 }
 
 pub fn parse_boot_entries(output: &str) -> BTreeSet<String> {
@@ -1305,6 +1375,16 @@ mod tests {
         buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
         // COFF file header (20 bytes)
         let coff = pe_offset + 4;
+        let machine: u16 = if cfg!(target_arch = "x86_64") {
+            0x8664
+        } else if cfg!(target_arch = "x86") {
+            0x014c
+        } else if cfg!(target_arch = "aarch64") {
+            0xAA64
+        } else {
+            0
+        };
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
         buf[coff + 2..coff + 4].copy_from_slice(&num_sections.to_le_bytes());
         buf[coff + 16..coff + 18].copy_from_slice(&(112u16).to_le_bytes()); // SizeOfOptionalHeader (PE32+)
         // Optional header (PE32+ = 0x020b)
@@ -1327,7 +1407,11 @@ mod tests {
         let kernel = synthetic_efistub_kernel();
         let kernel_len = kernel.len() as u64;
         fs::write(base.join("arch/boot/x86_64/vmlinuz-linux"), &kernel).unwrap();
-        fs::write(base.join("arch/boot/x86_64/initramfs-linux.img"), b"initrd-bytes").unwrap();
+        fs::write(
+            base.join("arch/boot/x86_64/initramfs-linux.img"),
+            b"initrd-bytes",
+        )
+        .unwrap();
         fs::write(base.join("arch/x86_64/airootfs.sfs"), b"squashfs-bytes").unwrap();
 
         ImageDescriptor {
@@ -1357,10 +1441,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_exact_efi_entry_label_without_matching_other_boot_numbers() {
+        let output =
+            "Boot0005* ramboot (Arch Linux) HD(1,GPT,... )\nBoot0006* Windows Boot Manager\n";
+        assert_eq!(
+            parse_boot_entry_label(output, "0005").as_deref(),
+            Some("ramboot (Arch Linux)")
+        );
+        assert_eq!(
+            parse_boot_entry_label(output, "0006").as_deref(),
+            Some("Windows Boot Manager")
+        );
+        assert_eq!(parse_boot_entry_label(output, "0007"), None);
+        assert_eq!(parse_boot_entry_label(output, "000G"), None);
+    }
+
+    #[test]
     fn parses_efibootmgr_entries_and_diff() {
-        let before = "BootCurrent: 0001\nBootOrder: 0001,0000\nBoot0000* Windows\nBoot0001* Linux\n";
+        let before =
+            "BootCurrent: 0001\nBootOrder: 0001,0000\nBoot0000* Windows\nBoot0001* Linux\n";
         let after = "BootNext: 000A\nBootCurrent: 0001\nBootOrder: 0001,0000\nBoot0000* Windows\nBoot0001* Linux\nBoot000A* ramboot\n";
-        assert_eq!(parse_created_bootnum(before, after).as_deref(), Some("000A"));
+        assert_eq!(
+            parse_created_bootnum(before, after).as_deref(),
+            Some("000A")
+        );
         assert_eq!(parse_bootnext(after).as_deref(), Some("000A"));
     }
 
@@ -1376,11 +1480,8 @@ mod tests {
             validate_staging_containment(Path::new("/boot"), Path::new("/boot/ramboot")).is_err()
         );
         assert!(
-            validate_staging_containment(
-                Path::new("/boot"),
-                Path::new("/boot/ramboot/arch-live")
-            )
-            .is_ok()
+            validate_staging_containment(Path::new("/boot"), Path::new("/boot/ramboot/arch-live"))
+                .is_ok()
         );
     }
 
@@ -1424,8 +1525,14 @@ mod tests {
             .unwrap();
 
         assert!(plan.cmdline.contains("copytoram"));
-        assert!(plan.cmdline.contains("archisodevice=/dev/disk/by-uuid/1234-ABCD"));
-        assert!(plan.cmdline.contains("initrd=\\ramboot\\arch-live\\arch\\boot\\x86_64\\initramfs-linux.img"));
+        assert!(
+            plan.cmdline
+                .contains("archisodevice=/dev/disk/by-uuid/1234-ABCD")
+        );
+        assert!(
+            plan.cmdline
+                .contains("initrd=\\ramboot\\arch-live\\arch\\boot\\x86_64\\initramfs-linux.img")
+        );
 
         let applied = strategy.apply(&plan, &mut NoopProgress).unwrap();
         assert_eq!(applied.efi_boot_num.as_deref(), Some("0005"));
@@ -1434,7 +1541,10 @@ mod tests {
             cmd == "efibootmgr" && args.iter().any(|a| a == "--create-only")
         }));
         assert!(!mock.state.borrow().commands.iter().any(|(cmd, args)| {
-            cmd == "efibootmgr" && args.iter().any(|a| a == "--create" || a == "-c" || a == "--bootorder")
+            cmd == "efibootmgr"
+                && args
+                    .iter()
+                    .any(|a| a == "--create" || a == "-c" || a == "--bootorder")
         }));
 
         // Verify passes initially.
@@ -1626,6 +1736,19 @@ mod tests {
         assert!(validate_kernel_header(&far_pe_path, true).is_ok());
 
         // Truncated PE (only MZ + e_lfanew + PE\0\0, missing COFF/Optional header) is rejected.
+        // A valid PE signature for a different CPU architecture is rejected.
+        let wrong_arch = base.join("pe-wrong-arch");
+        let mut wrong = vec![0u8; 0x210];
+        write_synthetic_pe(&mut wrong, 0x40, 10, 1);
+        let wrong_machine: u16 = if cfg!(target_arch = "x86_64") {
+            0xAA64
+        } else {
+            0x8664
+        };
+        wrong[0x44..0x46].copy_from_slice(&wrong_machine.to_le_bytes());
+        fs::write(&wrong_arch, &wrong).unwrap();
+        assert!(validate_kernel_header(&wrong_arch, true).is_err());
+
         let trunc_pe = base.join("pe-trunc");
         let mut trunc = vec![0u8; 0x60];
         trunc[0] = b'M';
