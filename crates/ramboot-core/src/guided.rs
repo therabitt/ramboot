@@ -1097,7 +1097,16 @@ pub fn parse_boot_entry_label(output: &str, bootnum: &str) -> Option<String> {
         if separator != b'*' && separator != b' ' {
             return None;
         }
-        let description = rest[5..].split('\t').next()?.trim();
+        let description = rest[5..].trim();
+        let description = description
+            .split_once('\t')
+            .map_or(description, |(label, _)| label)
+            .split_once(" HD(")
+            .map_or_else(
+                || description.split_once(" File(").map_or(description, |(label, _)| label),
+                |(label, _)| label,
+            )
+            .trim();
         (!description.is_empty()).then(|| description.to_string())
     })
 }
@@ -1411,7 +1420,7 @@ mod tests {
 
     #[test]
     fn parses_exact_efi_entry_label_without_matching_other_boot_numbers() {
-        let output = "Boot0005* ramboot (Arch Linux)\\tHD(1,GPT,... )\\nBoot0006* Windows Boot Manager\\n";
+        let output = "Boot0005* ramboot (Arch Linux) HD(1,GPT,... )\nBoot0006* Windows Boot Manager\n";
         assert_eq!(parse_boot_entry_label(output, "0005").as_deref(), Some("ramboot (Arch Linux)"));
         assert_eq!(parse_boot_entry_label(output, "0006").as_deref(), Some("Windows Boot Manager"));
         assert_eq!(parse_boot_entry_label(output, "0007"), None);
