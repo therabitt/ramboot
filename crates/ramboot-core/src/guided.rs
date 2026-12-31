@@ -857,6 +857,19 @@ pub(crate) fn has_valid_pe_signature<R: std::io::Read + std::io::Seek>(
     }
 
     let coff = &pe_and_coff[4..24];
+    let machine = u16::from_le_bytes([coff[0], coff[1]]);
+    let expected_machine = if cfg!(target_arch = "x86_64") {
+        0x8664
+    } else if cfg!(target_arch = "x86") {
+        0x014c
+    } else if cfg!(target_arch = "aarch64") {
+        0xAA64
+    } else {
+        return false;
+    };
+    if machine != expected_machine {
+        return false;
+    }
     let num_sections = u16::from_le_bytes([coff[2], coff[3]]) as u64;
     let size_of_optional_header = u16::from_le_bytes([coff[16], coff[17]]) as u64;
     if num_sections == 0 || size_of_optional_header < MIN_PE32_OPT_LEN {
@@ -1335,6 +1348,16 @@ mod tests {
         buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
         // COFF file header (20 bytes)
         let coff = pe_offset + 4;
+        let machine: u16 = if cfg!(target_arch = "x86_64") {
+            0x8664
+        } else if cfg!(target_arch = "x86") {
+            0x014c
+        } else if cfg!(target_arch = "aarch64") {
+            0xAA64
+        } else {
+            0
+        };
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
         buf[coff + 2..coff + 4].copy_from_slice(&num_sections.to_le_bytes());
         buf[coff + 16..coff + 18].copy_from_slice(&(112u16).to_le_bytes()); // SizeOfOptionalHeader (PE32+)
         // Optional header (PE32+ = 0x020b)
@@ -1665,6 +1688,15 @@ mod tests {
         assert!(validate_kernel_header(&far_pe_path, true).is_ok());
 
         // Truncated PE (only MZ + e_lfanew + PE\0\0, missing COFF/Optional header) is rejected.
+        // A valid PE signature for a different CPU architecture is rejected.
+        let wrong_arch = base.join("pe-wrong-arch");
+        let mut wrong = vec![0u8; 0x210];
+        write_synthetic_pe(&mut wrong, 0x40, 10, 1);
+        let wrong_machine: u16 = if cfg!(target_arch = "x86_64") { 0xAA64 } else { 0x8664 };
+        wrong[0x44..0x46].copy_from_slice(&wrong_machine.to_le_bytes());
+        fs::write(&wrong_arch, &wrong).unwrap();
+        assert!(validate_kernel_header(&wrong_arch, true).is_err());
+
         let trunc_pe = base.join("pe-trunc");
         let mut trunc = vec![0u8; 0x60];
         trunc[0] = b'M';
