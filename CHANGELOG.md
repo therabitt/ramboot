@@ -2,6 +2,27 @@
 
 All notable changes to `ramboot` are documented in this file.
 
+## [0.2.0] — 2026-12-31
+
+Adds the **iPXE / `netboot.xyz` ESP** network-boot backend (`--mode ipxe`) to bypass small ESP capacities and FAT32 4 GiB limits.
+
+### Added
+- **`IpxeEspStrategy` (`--mode ipxe --efi <path> --staging <esp-mount>`):**
+  - Stages an external ~1 MiB UEFI network bootloader (e.g. `netboot.xyz.efi` or `ipxe.efi`) under `<mount>/ramboot/ipxe-netboot/` with only 16 MiB headroom.
+  - Validates the full PE/COFF EFI Application header (`MZ`, `e_lfanew`, `PE\0\0`, COFF/Optional header, `Subsystem == 10`, section table bounds) before touching NVRAM.
+  - Probes `/sys/class/net` (`probe_network_summary()`) and warns when only Wi-Fi or no wired Ethernet link is active.
+  - Uses `efibootmgr --create-only` + one-shot `BootNext` (`BootOrder` untouched), SHA-256 verification, `--keep-rescue` marker, portable `ramboot-manifest.json`, auto-rollback, `cancel`/`undo`, and `cleanup`.
+- **Documentation & Licensing:**
+  - Added third-party license attributions (`netboot.xyz`: Apache-2.0, `iPXE`: GPLv2+ / UBDL); upstream binaries are not bundled or redistributed.
+
+### Security
+- Validated `entry.dest_relative` in `IpxeEspStrategy::apply()` via `validate_safe_relative_path()` and enforced single-component filenames to reject path traversal and subdirectories.
+
+### Verified End-to-End (QEMU/OVMF UEFI VM)
+- `cargo test --offline --locked --workspace` → **42 passed, 0 failed** (`40` core + `2` cli).
+- Host dry-run: `netboot.xyz.efi` (`1.14 MiB`) required `17.14 MiB` on `/boot` and warned on Wi-Fi `wlp1s0`.
+- Live VM boot: booted directly into `netboot.xyz v3.x` via one-shot `BootNext`, returned cleanly to `Arch Linux 7.3.11-arch1-2`, failed fast on `cleanup` without `--force`, and removed `Boot0002` + `/boot/ramboot` completely with `cleanup --force`.
+
 ## [0.1.0] — 2026-12-30
 
 First public release of `ramboot` — a zero-dependency-heavy, single-binary Rust tool (CLI + interactive TUI) to safely boot and install Linux ISOs into RAM without a USB flash drive.

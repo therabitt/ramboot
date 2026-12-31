@@ -1,7 +1,7 @@
 # ramboot *(working title)*
 
 [![CI](https://github.com/therabitt/ramboot/actions/workflows/ci.yml/badge.svg)](https://github.com/therabitt/ramboot/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
 
 A single-binary Rust tool (CLI + TUI, future GUI) to safely install or replace an operating system **without a USB flash drive**, automatically choosing the safest RAM-boot mechanism for your hardware.
