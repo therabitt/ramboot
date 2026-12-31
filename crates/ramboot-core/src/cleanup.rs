@@ -432,6 +432,74 @@ mod tests {
         }
     }
 
+    fn portable_manifest_fixture(base: &Path) -> (PathBuf, PathBuf, AppliedState) {
+        let root = base.join("esp");
+        let staging_dir = root.join(RAMBOOT_DIR_NAME).join("arch-live");
+        fs::create_dir_all(staging_dir.join("boot")).unwrap();
+        let staged_file = staging_dir.join("boot/vmlinuz");
+        fs::write(&staged_file, b"kernel").unwrap();
+        let manifest_path = staging_dir.join(STAGING_MANIFEST_NAME);
+        let state = AppliedState {
+            schema_version: STATE_SCHEMA_VERSION,
+            mode: BootMode::Guided,
+            source_image: "/tmp/arch.iso".into(),
+            staging_root: Some(root.to_string_lossy().to_string()),
+            staging_dir: Some(staging_dir.to_string_lossy().to_string()),
+            staged_files: vec![staged_file.to_string_lossy().to_string()],
+            file_records: vec![crate::state::StagedFileRecord {
+                relative_path: "boot/vmlinuz".into(),
+                absolute_path: staged_file.to_string_lossy().to_string(),
+                size_bytes: 6,
+                sha256: "a".repeat(64),
+            }],
+            efi_boot_num: Some("0005".into()),
+            efi_label: Some("ramboot (Arch Linux)".into()),
+            boot_next_armed: true,
+            keep_rescue: false,
+            created_at_unix: 1,
+        };
+        fs::write(&manifest_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        (root, manifest_path, state)
+    }
+
+    #[test]
+    fn validates_portable_manifest_location_and_records() {
+        let base = std::env::temp_dir().join(format!("ramboot_manifest_valid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, manifest, state) = portable_manifest_fixture(&base);
+        let staging_dir = root.join(RAMBOOT_DIR_NAME).join("arch-live");
+        assert!(validate_portable_manifest(&root, &staging_dir, &manifest, &state));
+
+        let mut forged = state.clone();
+        forged.staging_dir = Some(root.join("outside").to_string_lossy().to_string());
+        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &forged));
+
+        let mut traversal = state.clone();
+        traversal.file_records[0].relative_path = "../outside".into();
+        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &traversal));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_portable_manifest_with_symlinked_staged_file() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("ramboot_manifest_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, manifest, mut state) = portable_manifest_fixture(&base);
+        let staging_dir = root.join(RAMBOOT_DIR_NAME).join("arch-live");
+        let staged_file = staging_dir.join("boot/vmlinuz");
+        let victim = base.join("victim");
+        fs::write(&victim, b"kernel").unwrap();
+        fs::remove_file(&staged_file).unwrap();
+        symlink(&victim, &staged_file).unwrap();
+        state.file_records[0].sha256 = "b".repeat(64);
+
+        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &state));
+        let _ = fs::remove_dir_all(base);
+    }
+
     #[test]
     fn parses_only_ramboot_efi_entries() {
         let sample = "\
