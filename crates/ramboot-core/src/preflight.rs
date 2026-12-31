@@ -113,7 +113,10 @@ impl PreflightChecker {
                 kexec_findings.push(CheckFinding {
                     code: "security.lockdown_active".into(),
                     severity: CheckSeverity::Blocker,
-                    message: format!("Kernel lockdown ({:?}) blocks arbitrary kexec.", host.lockdown),
+                    message: format!(
+                        "Kernel lockdown ({:?}) blocks arbitrary kexec.",
+                        host.lockdown
+                    ),
                     hint: Some(
                         "Use Guided (BootNext) mode instead, or disable Secure Boot/lockdown."
                             .into(),
@@ -241,7 +244,10 @@ impl PreflightChecker {
                         gib(host.memory.total_bytes),
                         gib(image.min_ram_bytes)
                     ),
-                    hint: Some("Use a larger-RAM machine or future low-RAM staging/trampoline mode.".into()),
+                    hint: Some(
+                        "Use a larger-RAM machine or future low-RAM staging/trampoline mode."
+                            .into(),
+                    ),
                 });
             } else if host.memory.total_bytes < image.recommended_ram_bytes {
                 findings.push(CheckFinding {
@@ -310,7 +316,9 @@ impl PreflightChecker {
 }
 
 fn finalize_mode(mode: BootMode, findings: Vec<CheckFinding>) -> ModeReadiness {
-    let ready = !findings.iter().any(|f| f.severity == CheckSeverity::Blocker);
+    let ready = !findings
+        .iter()
+        .any(|f| f.severity == CheckSeverity::Blocker);
     ModeReadiness {
         mode,
         ready,

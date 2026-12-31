@@ -42,7 +42,12 @@ pub struct CleanupDiscovery {
 /// Accept only portable manifests whose location and cleanup targets are
 /// consistent with the directory that contains the manifest. The ESP is
 /// externally writable, so its JSON must never be treated as trusted state.
-fn validate_portable_manifest(root: &Path, staging_dir: &Path, manifest_path: &Path, state: &AppliedState) -> bool {
+fn validate_portable_manifest(
+    root: &Path,
+    staging_dir: &Path,
+    manifest_path: &Path,
+    state: &AppliedState,
+) -> bool {
     if state.schema_version != STATE_SCHEMA_VERSION
         || state.mode == BootMode::Kexec
         || state.staging_root.as_deref() != Some(root.to_string_lossy().as_ref())
@@ -55,7 +60,10 @@ fn validate_portable_manifest(root: &Path, staging_dir: &Path, manifest_path: &P
         return false;
     };
     let expected_slug = match state.mode {
-        BootMode::Guided => matches!(slug, "arch-live" | "debian-live" | "ubuntu-live" | "fedora-live"),
+        BootMode::Guided => matches!(
+            slug,
+            "arch-live" | "debian-live" | "ubuntu-live" | "fedora-live"
+        ),
         BootMode::Ipxe => slug == "ipxe-netboot",
         BootMode::Kexec => false,
     };
@@ -63,8 +71,14 @@ fn validate_portable_manifest(root: &Path, staging_dir: &Path, manifest_path: &P
     if !expected_slug
         || staging_dir.parent() != Some(expected_parent.as_path())
         || manifest_path != staging_dir.join(STAGING_MANIFEST_NAME)
-        || !state.efi_boot_num.as_deref().is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-        || !state.efi_label.as_deref().is_some_and(|label| label.starts_with("ramboot (") && label.ends_with(')'))
+        || !state
+            .efi_boot_num
+            .as_deref()
+            .is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !state
+            .efi_label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("ramboot (") && label.ends_with(')'))
         || state.file_records.is_empty()
     {
         return false;
@@ -94,7 +108,9 @@ fn validate_portable_manifest(root: &Path, staging_dir: &Path, manifest_path: &P
     for record in &state.file_records {
         let relative = Path::new(&record.relative_path);
         if relative.as_os_str().is_empty()
-            || relative.components().any(|part| !matches!(part, Component::Normal(_)))
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
             || record.sha256.len() != 64
             || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -235,10 +251,14 @@ pub fn discover_cleanup_with_runner(
     state_store: &StateStore,
     runner: &dyn CommandRunner,
 ) -> CleanupDiscovery {
-    let active_manifest = state_store.load().ok().flatten().map(|state| DiscoveredManifest {
-        manifest_path: state_store.path().to_string_lossy().to_string(),
-        state,
-    });
+    let active_manifest = state_store
+        .load()
+        .ok()
+        .flatten()
+        .map(|state| DiscoveredManifest {
+            manifest_path: state_store.path().to_string_lossy().to_string(),
+            state,
+        });
 
     let known_bootnums: BTreeSet<String> = active_manifest
         .iter()
@@ -279,11 +299,7 @@ pub fn discover_cleanup_with_runner(
     }
 }
 
-pub fn cleanup_manifest(
-    state: &AppliedState,
-    state_store: StateStore,
-    force: bool,
-) -> Result<()> {
+pub fn cleanup_manifest(state: &AppliedState, state_store: StateStore, force: bool) -> Result<()> {
     cleanup_manifest_with_runner(state, state_store, force, SystemRunner)
 }
 
@@ -464,19 +480,35 @@ mod tests {
 
     #[test]
     fn validates_portable_manifest_location_and_records() {
-        let base = std::env::temp_dir().join(format!("ramboot_manifest_valid_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("ramboot_manifest_valid_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (root, manifest, state) = portable_manifest_fixture(&base);
         let staging_dir = root.join(RAMBOOT_DIR_NAME).join("arch-live");
-        assert!(validate_portable_manifest(&root, &staging_dir, &manifest, &state));
+        assert!(validate_portable_manifest(
+            &root,
+            &staging_dir,
+            &manifest,
+            &state
+        ));
 
         let mut forged = state.clone();
         forged.staging_dir = Some(root.join("outside").to_string_lossy().to_string());
-        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &forged));
+        assert!(!validate_portable_manifest(
+            &root,
+            &staging_dir,
+            &manifest,
+            &forged
+        ));
 
         let mut traversal = state.clone();
         traversal.file_records[0].relative_path = "../outside".into();
-        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &traversal));
+        assert!(!validate_portable_manifest(
+            &root,
+            &staging_dir,
+            &manifest,
+            &traversal
+        ));
         let _ = fs::remove_dir_all(base);
     }
 
@@ -485,7 +517,8 @@ mod tests {
     fn rejects_portable_manifest_with_symlinked_staged_file() {
         use std::os::unix::fs::symlink;
 
-        let base = std::env::temp_dir().join(format!("ramboot_manifest_symlink_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("ramboot_manifest_symlink_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (root, manifest, mut state) = portable_manifest_fixture(&base);
         let staging_dir = root.join(RAMBOOT_DIR_NAME).join("arch-live");
@@ -496,7 +529,12 @@ mod tests {
         symlink(&victim, &staged_file).unwrap();
         state.file_records[0].sha256 = "b".repeat(64);
 
-        assert!(!validate_portable_manifest(&root, &staging_dir, &manifest, &state));
+        assert!(!validate_portable_manifest(
+            &root,
+            &staging_dir,
+            &manifest,
+            &state
+        ));
         let _ = fs::remove_dir_all(base);
     }
 
@@ -539,7 +577,9 @@ Boot000A* ramboot (Ubuntu Live)
         let runner = MockCleanupRunner::new(Some("0005"), vec![("0005", "ramboot (Arch Linux)")]);
 
         // Blocked without force.
-        assert!(cleanup_manifest_with_runner(&state, store.clone(), false, runner.clone()).is_err());
+        assert!(
+            cleanup_manifest_with_runner(&state, store.clone(), false, runner.clone()).is_err()
+        );
         assert!(runner.deleted.borrow().is_empty());
 
         // Allowed with force.

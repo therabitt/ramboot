@@ -118,7 +118,9 @@ impl RawModeGuard {
             .stdin(std::process::Stdio::inherit())
             .status()?;
         if !status.success() {
-            return Err(io::Error::other("failed to enable raw terminal mode via stty"));
+            return Err(io::Error::other(
+                "failed to enable raw terminal mode via stty",
+            ));
         }
 
         let mut out = io::stdout();
@@ -188,8 +190,21 @@ pub fn run_tui(state_store: StateStore) -> Result<(), Box<dyn std::error::Error>
         }
         items.push("Quit".to_string());
 
-        let header = render_home_header(&pal, &host, &doctor.guided.ready, &doctor.kexec.ready, has_cleanup);
-        let Some(choice) = select_menu(&guard, &pal, "ramboot — USB-less OS Installer", &header, &items)? else {
+        let header = render_home_header(
+            &pal,
+            &host,
+            &doctor.guided.ready,
+            &doctor.kexec.ready,
+            has_cleanup,
+        );
+        let Some(choice) = select_menu(
+            &guard,
+            &pal,
+            "ramboot — USB-less OS Installer",
+            &header,
+            &items,
+        )?
+        else {
             break;
         };
 
@@ -253,7 +268,10 @@ fn show_doctor(
     let report = PreflightChecker::new().doctor(host);
     clear_screen();
     println!("{}", pal.title("ramboot — Host Doctor (read-only)"));
-    println!("{}", pal.dim("────────────────────────────────────────────────────────────"));
+    println!(
+        "{}",
+        pal.dim("────────────────────────────────────────────────────────────")
+    );
     println!(
         "  Host:     {} / {} (kernel {})",
         host.os,
@@ -327,7 +345,8 @@ fn run_install_wizard(
     };
 
     let compat = PreflightChecker::new().evaluate_image(host, image.clone());
-    let mut mode_header = format_image_summary(pal, &image, &compat.guided.ready, &compat.kexec.ready);
+    let mut mode_header =
+        format_image_summary(pal, &image, &compat.guided.ready, &compat.kexec.ready);
 
     // Surface key caveats early (before users spend time picking targets).
     let mut early_notes = Vec::new();
@@ -342,7 +361,10 @@ fn run_install_wizard(
             early_notes.push(f.message.clone());
         }
     }
-    if host.root_mount.as_ref().is_some_and(|r| r.fstype.eq_ignore_ascii_case("btrfs"))
+    if host
+        .root_mount
+        .as_ref()
+        .is_some_and(|r| r.fstype.eq_ignore_ascii_case("btrfs"))
         && compat.kexec.ready
     {
         early_notes.push(
@@ -360,15 +382,30 @@ fn run_install_wizard(
     // Step 3: Pick mode.
     let guided_item = format!(
         "Guided (UEFI BootNext + RAM copy) [{}]",
-        if compat.guided.ready { "READY" } else { "BLOCKED" }
+        if compat.guided.ready {
+            "READY"
+        } else {
+            "BLOCKED"
+        }
     );
     let kexec_item = format!(
         "Minimal Disk Touch (kexec loopback) [{}]",
-        if compat.kexec.ready { "READY" } else { "BLOCKED" }
+        if compat.kexec.ready {
+            "READY"
+        } else {
+            "BLOCKED"
+        }
     );
     let mode_items = vec![guided_item, kexec_item, "Back".to_string()];
 
-    let Some(mode_idx) = select_menu(guard, pal, "Step 2/4 — Select Boot Mode", &mode_header, &mode_items)? else {
+    let Some(mode_idx) = select_menu(
+        guard,
+        pal,
+        "Step 2/4 — Select Boot Mode",
+        &mode_header,
+        &mode_items,
+    )?
+    else {
         return Ok(());
     };
 
@@ -482,7 +519,14 @@ fn run_install_wizard(
         "Apply Plan Now (requires typing 'yes')".to_string(),
         "Back".to_string(),
     ];
-    let Some(action_idx) = select_menu(guard, pal, "Step 4/4 — Review Execution Plan", &plan_text, &actions)? else {
+    let Some(action_idx) = select_menu(
+        guard,
+        pal,
+        "Step 4/4 — Review Execution Plan",
+        &plan_text,
+        &actions,
+    )?
+    else {
         return Ok(());
     };
 
@@ -516,7 +560,10 @@ fn run_install_wizard(
                     let verify_ok = match &report {
                         Ok(r) => {
                             if r.ok {
-                                summary_lines.push(format!("  {}", pal.ok("Prepared & verified successfully!")));
+                                summary_lines.push(format!(
+                                    "  {}",
+                                    pal.ok("Prepared & verified successfully!")
+                                ));
                             } else {
                                 summary_lines.push(format!(
                                     "  {}",
@@ -565,7 +612,11 @@ fn run_install_wizard(
                         &header,
                         &post_actions,
                     )? {
-                        let wants_cancel = if verify_ok { post_idx == 1 } else { post_idx == 0 };
+                        let wants_cancel = if verify_ok {
+                            post_idx == 1
+                        } else {
+                            post_idx == 0
+                        };
                         if wants_cancel {
                             match strategy.undo(&state) {
                                 Ok(()) => show_message(
@@ -599,7 +650,10 @@ fn run_install_wizard(
     Ok(())
 }
 
-fn pick_iso(guard: &RawModeGuard, pal: &Palette) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+fn pick_iso(
+    guard: &RawModeGuard,
+    pal: &Palette,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     let found = scan_iso_files();
     let mut items: Vec<String> = found
         .iter()
@@ -614,7 +668,8 @@ fn pick_iso(guard: &RawModeGuard, pal: &Palette) -> Result<Option<PathBuf>, Box<
         format!("  Found {} ISO image(s):", found.len())
     };
 
-    let Some(idx) = select_menu(guard, pal, "Step 1/4 — Select ISO Image", &header, &items)? else {
+    let Some(idx) = select_menu(guard, pal, "Step 1/4 — Select ISO Image", &header, &items)?
+    else {
         return Ok(None);
     };
 
@@ -718,8 +773,14 @@ fn run_cleanup_menu(
         items.push(format!("Cleanup staged manifest: {}", m.manifest_path));
     }
     for e in &discovery.orphan_efi_entries {
-        summary.push(format!("  Orphan UEFI entry: Boot{} ({})", e.boot_num, e.label));
-        items.push(format!("Delete orphan EFI entry Boot{} ({})", e.boot_num, e.label));
+        summary.push(format!(
+            "  Orphan UEFI entry: Boot{} ({})",
+            e.boot_num, e.label
+        ));
+        items.push(format!(
+            "Delete orphan EFI entry Boot{} ({})",
+            e.boot_num, e.label
+        ));
     }
     items.push("Back".to_string());
 
@@ -748,7 +809,11 @@ fn run_cleanup_menu(
                     show_message(
                         guard,
                         pal,
-                        if report.ok { "Verification OK" } else { "Verification Failed" },
+                        if report.ok {
+                            "Verification OK"
+                        } else {
+                            "Verification Failed"
+                        },
                         &body,
                         !report.ok,
                     );
@@ -764,11 +829,15 @@ fn run_cleanup_menu(
             } else {
                 "Type 'yes' to undo and remove staged files"
             };
-            if prompt_line(guard, pal, prompt)?
-                .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
-            {
+            if prompt_line(guard, pal, prompt)?.is_some_and(|s| s.eq_ignore_ascii_case("yes")) {
                 match cleanup_manifest(&active.state, state_store.clone(), force) {
-                    Ok(()) => show_message(guard, pal, "Cleanup Complete", "Active state reverted cleanly.", false),
+                    Ok(()) => show_message(
+                        guard,
+                        pal,
+                        "Cleanup Complete",
+                        "Active state reverted cleanly.",
+                        false,
+                    ),
                     Err(e) => show_message(guard, pal, "Cleanup Failed", &format!("{e}"), true),
                 }
             }
@@ -782,7 +851,13 @@ fn run_cleanup_menu(
                 .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
         {
             match cleanup_manifest(&m.state, state_store.clone(), m.state.keep_rescue) {
-                Ok(()) => show_message(guard, pal, "Cleanup Complete", "Staged manifest removed cleanly.", false),
+                Ok(()) => show_message(
+                    guard,
+                    pal,
+                    "Cleanup Complete",
+                    "Staged manifest removed cleanly.",
+                    false,
+                ),
                 Err(e) => show_message(guard, pal, "Cleanup Failed", &format!("{e}"), true),
             }
         }
@@ -795,7 +870,13 @@ fn run_cleanup_menu(
             .is_some_and(|s| s.eq_ignore_ascii_case("yes"))
     {
         match delete_orphan_efi_entry(entry, &ramboot_core::SystemRunner) {
-            Ok(()) => show_message(guard, pal, "EFI Entry Removed", "Orphan ramboot entry deleted.", false),
+            Ok(()) => show_message(
+                guard,
+                pal,
+                "EFI Entry Removed",
+                "Orphan ramboot entry deleted.",
+                false,
+            ),
             Err(e) => show_message(guard, pal, "Delete Failed", &format!("{e}"), true),
         }
     }
@@ -803,7 +884,12 @@ fn run_cleanup_menu(
     Ok(())
 }
 
-fn format_image_summary(pal: &Palette, img: &ImageDescriptor, guided_ok: &bool, kexec_ok: &bool) -> String {
+fn format_image_summary(
+    pal: &Palette,
+    img: &ImageDescriptor,
+    guided_ok: &bool,
+    kexec_ok: &bool,
+) -> String {
     format!(
         "  Image:   {} ({})\n\
          \x20 Size:    {:.2} GiB ISO | {:.2} GiB staged ({} payload layer(s))\n\
@@ -816,8 +902,16 @@ fn format_image_summary(pal: &Palette, img: &ImageDescriptor, guided_ok: &bool, 
         img.payload_files.len(),
         gib(img.min_ram_bytes),
         gib(img.recommended_ram_bytes),
-        if *guided_ok { pal.ok("YES") } else { pal.err("NO") },
-        if *kexec_ok { pal.ok("YES") } else { pal.err("NO") },
+        if *guided_ok {
+            pal.ok("YES")
+        } else {
+            pal.err("NO")
+        },
+        if *kexec_ok {
+            pal.ok("YES")
+        } else {
+            pal.err("NO")
+        },
     )
 }
 
@@ -831,7 +925,11 @@ fn format_plan_summary(pal: &Palette, plan: &ExecutionPlan) -> String {
     }
     lines.push(format!("  Cmdline: {}", plan.cmdline));
     if !plan.warnings.is_empty() {
-        lines.push(format!("  {} {}", pal.warn("Warnings:"), plan.warnings.len()));
+        lines.push(format!(
+            "  {} {}",
+            pal.warn("Warnings:"),
+            plan.warnings.len()
+        ));
         for w in &plan.warnings {
             lines.push(format!("    - {w}"));
         }
@@ -899,7 +997,10 @@ fn select_menu(
     loop {
         clear_screen();
         println!("{}", pal.title(title));
-        println!("{}", pal.dim("────────────────────────────────────────────────────────────"));
+        println!(
+            "{}",
+            pal.dim("────────────────────────────────────────────────────────────")
+        );
         if !header.is_empty() {
             println!("{header}\n");
         }
@@ -958,7 +1059,10 @@ fn show_message(guard: &RawModeGuard, pal: &Palette, title: &str, body: &str, is
         pal.title(title)
     };
     println!("{heading}");
-    println!("{}", pal.dim("────────────────────────────────────────────────────────────"));
+    println!(
+        "{}",
+        pal.dim("────────────────────────────────────────────────────────────")
+    );
     for line in body.lines() {
         println!("  {line}");
     }
@@ -1039,6 +1143,9 @@ mod tests {
                 PathBuf::from(home).join("Downloads/test.iso")
             );
         }
-        assert_eq!(expand_tilde("/tmp/test.iso"), PathBuf::from("/tmp/test.iso"));
+        assert_eq!(
+            expand_tilde("/tmp/test.iso"),
+            PathBuf::from("/tmp/test.iso")
+        );
     }
 }

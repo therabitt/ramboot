@@ -7,8 +7,7 @@ use std::path::Path;
 use crate::error::Result;
 
 const INITIAL_STATE: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
 const K: [u32; 64] = [
@@ -47,7 +46,9 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
-        self.bit_len = self.bit_len.wrapping_add((data.len() as u64).wrapping_mul(8));
+        self.bit_len = self
+            .bit_len
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
 
         if self.buffer_len > 0 {
             let needed = 64 - self.buffer_len;

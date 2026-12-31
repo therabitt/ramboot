@@ -176,10 +176,8 @@ mod tests {
     use super::*;
 
     fn temp_state_path(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "ramboot_state_test_{name}_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("ramboot_state_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         base.join("state.json")
     }

@@ -213,9 +213,11 @@ impl<R: CommandRunner + 'static> IpxeEspStrategy<R> {
             }
         }
 
-        let efi_loader_path = to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(IPXE_SLUG).join(&file_name));
+        let efi_loader_path =
+            to_efi_path(&Path::new(RAMBOOT_DIR_NAME).join(IPXE_SLUG).join(&file_name));
         let efi_label = IPXE_DEFAULT_LABEL.to_string();
-        let canonical_src = fs::canonicalize(efi_source).unwrap_or_else(|_| efi_source.to_path_buf());
+        let canonical_src =
+            fs::canonicalize(efi_source).unwrap_or_else(|_| efi_source.to_path_buf());
 
         let mut steps = vec![
             PlanStep {
@@ -255,8 +257,9 @@ impl<R: CommandRunner + 'static> IpxeEspStrategy<R> {
 
         if keep_rescue {
             steps.push(PlanStep {
-                description: "Write `RAMBOOT_RESCUE_README.txt` marker (requires `--force` on cleanup)"
-                    .into(),
+                description:
+                    "Write `RAMBOOT_RESCUE_README.txt` marker (requires `--force` on cleanup)"
+                        .into(),
                 target: Some(staging_dir.to_string_lossy().to_string()),
                 destructive: false,
             });
@@ -380,11 +383,7 @@ impl<R: CommandRunner + 'static> BootStrategy for IpxeEspStrategy<R> {
         ))
     }
 
-    fn apply(
-        &self,
-        plan: &ExecutionPlan,
-        progress: &mut dyn ProgressSink,
-    ) -> Result<AppliedState> {
+    fn apply(&self, plan: &ExecutionPlan, progress: &mut dyn ProgressSink) -> Result<AppliedState> {
         if plan.dry_run {
             return Err(RambootError::InvalidState(
                 "refusing to apply a dry-run execution plan".into(),
@@ -398,12 +397,15 @@ impl<R: CommandRunner + 'static> BootStrategy for IpxeEspStrategy<R> {
             )));
         }
 
-        let staging_root = PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
-            RambootError::InvalidState("plan is missing staging_root".into())
-        })?);
-        let staging_dir = PathBuf::from(plan.staging_dir.as_deref().ok_or_else(|| {
-            RambootError::InvalidState("plan is missing staging_dir".into())
-        })?);
+        let staging_root =
+            PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
+                RambootError::InvalidState("plan is missing staging_root".into())
+            })?);
+        let staging_dir = PathBuf::from(
+            plan.staging_dir
+                .as_deref()
+                .ok_or_else(|| RambootError::InvalidState("plan is missing staging_dir".into()))?,
+        );
         let efi_disk = plan
             .efi_disk
             .as_deref()
@@ -544,12 +546,13 @@ impl<R: CommandRunner + 'static> BootStrategy for IpxeEspStrategy<R> {
             self.run_checked("efibootmgr", &create_args)?;
             let after = self.run_checked("efibootmgr", &[])?;
 
-            let bootnum = parse_created_bootnum(&before.stdout, &after.stdout).ok_or_else(|| {
-                RambootError::ParseError(
+            let bootnum =
+                parse_created_bootnum(&before.stdout, &after.stdout).ok_or_else(|| {
+                    RambootError::ParseError(
                     "could not identify newly created UEFI BootXXXX entry from `efibootmgr` output"
                         .into(),
                 )
-            })?;
+                })?;
             created_bootnum = Some(bootnum.clone());
 
             progress.on_step(
@@ -585,7 +588,10 @@ impl<R: CommandRunner + 'static> BootStrategy for IpxeEspStrategy<R> {
             progress.on_step(
                 5,
                 total_steps,
-                &format!("Writing state manifest {}", self.state_store.path().display()),
+                &format!(
+                    "Writing state manifest {}",
+                    self.state_store.path().display()
+                ),
             );
             self.state_store.save(&state)?;
 
@@ -852,9 +858,21 @@ mod tests {
         let applied = strategy.apply(&plan, &mut NoopProgress).unwrap();
         assert_eq!(applied.mode, BootMode::Ipxe);
         assert_eq!(applied.efi_boot_num.as_deref(), Some("0007"));
-        assert!(stage_root.join("ramboot/ipxe-netboot/netboot.xyz.efi").is_file());
-        assert!(stage_root.join("ramboot/ipxe-netboot/RAMBOOT_RESCUE_README.txt").is_file());
-        assert!(stage_root.join("ramboot/ipxe-netboot/ramboot-manifest.json").is_file());
+        assert!(
+            stage_root
+                .join("ramboot/ipxe-netboot/netboot.xyz.efi")
+                .is_file()
+        );
+        assert!(
+            stage_root
+                .join("ramboot/ipxe-netboot/RAMBOOT_RESCUE_README.txt")
+                .is_file()
+        );
+        assert!(
+            stage_root
+                .join("ramboot/ipxe-netboot/ramboot-manifest.json")
+                .is_file()
+        );
 
         assert!(strategy.verify(&applied).unwrap().ok);
 
@@ -956,7 +974,10 @@ mod tests {
         for bad in ["../escape.efi", "/tmp/escape.efi", "nested/dir.efi"] {
             plan.staged_entries[0].dest_relative = bad.into();
             let err = strategy.apply(&plan, &mut NoopProgress).unwrap_err();
-            assert!(matches!(err, RambootError::UnsafePath(_)), "expected UnsafePath for `{bad}`, got {err}");
+            assert!(
+                matches!(err, RambootError::UnsafePath(_)),
+                "expected UnsafePath for `{bad}`, got {err}"
+            );
         }
 
         assert!(!base.join("escape.efi").exists());

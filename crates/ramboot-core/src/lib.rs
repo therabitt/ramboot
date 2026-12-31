@@ -36,15 +36,14 @@ pub use ipxe::{
     IPXE_DEFAULT_LABEL, IPXE_SLUG, IpxeEspStrategy, NetworkSummary, probe_network_summary,
     validate_efi_binary,
 };
-pub use kexec::{
-    DEFAULT_KEXEC_WORKDIR, KexecStrategy, build_kexec_cmdline, kexec_load_args,
-};
+pub use kexec::{DEFAULT_KEXEC_WORKDIR, KexecStrategy, build_kexec_cmdline, kexec_load_args};
 pub use preflight::{
-    CheckFinding, CheckSeverity, CompatibilityReport, DoctorReport, ModeReadiness,
-    PreflightChecker,
+    CheckFinding, CheckSeverity, CompatibilityReport, DoctorReport, ModeReadiness, PreflightChecker,
 };
 pub use sha256::{Sha256, sha256_bytes, sha256_file};
-pub use state::{AppliedState, DEFAULT_STATE_PATH, STATE_SCHEMA_VERSION, StagedFileRecord, StateStore};
+pub use state::{
+    AppliedState, DEFAULT_STATE_PATH, STATE_SCHEMA_VERSION, StagedFileRecord, StateStore,
+};
 pub use strategy::{
     BootMode, BootStrategy, CompatibilityStatus, ExecutionPlan, PlanRequest, PlanStep,
     PlannedFileCopy, ProgressSink, VerificationReport,

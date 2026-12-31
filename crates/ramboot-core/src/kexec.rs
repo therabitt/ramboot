@@ -183,14 +183,18 @@ impl<R: CommandRunner> KexecStrategy<R> {
 
         let steps = vec![
             PlanStep {
-                description: format!("Create temporary RAM-backed workdir `{}`", staging_dir.display()),
+                description: format!(
+                    "Create temporary RAM-backed workdir `{}`",
+                    staging_dir.display()
+                ),
                 target: Some(staging_dir.to_string_lossy().to_string()),
                 destructive: false,
             },
             PlanStep {
                 description: format!(
                     "Extract only kernel + initrd ({:.1} MiB) from `{}` and compute SHA-256 digests",
-                    (request.image.kernel_size_bytes + request.image.initrd_size_bytes) as f64 / MIB as f64,
+                    (request.image.kernel_size_bytes + request.image.initrd_size_bytes) as f64
+                        / MIB as f64,
                     request.image.source_path
                 ),
                 target: Some(staging_dir.to_string_lossy().to_string()),
@@ -260,7 +264,12 @@ impl<R: CommandRunner> KexecStrategy<R> {
         Ok(())
     }
 
-    fn rollback_best_effort(&self, staging_dir: &Path, created_files: &[PathBuf], kexec_loaded: bool) {
+    fn rollback_best_effort(
+        &self,
+        staging_dir: &Path,
+        created_files: &[PathBuf],
+        kexec_loaded: bool,
+    ) {
         if kexec_loaded {
             let _ = self.runner.run("kexec", &["-u".to_string()]);
         }
@@ -324,11 +333,7 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
         )
     }
 
-    fn apply(
-        &self,
-        plan: &ExecutionPlan,
-        progress: &mut dyn ProgressSink,
-    ) -> Result<AppliedState> {
+    fn apply(&self, plan: &ExecutionPlan, progress: &mut dyn ProgressSink) -> Result<AppliedState> {
         if plan.dry_run {
             return Err(RambootError::InvalidState(
                 "refusing to apply a dry-run execution plan".into(),
@@ -357,9 +362,11 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
         let staging_root = PathBuf::from(plan.staging_root.as_deref().ok_or_else(|| {
             RambootError::InvalidState("plan is missing staging_root (workdir)".into())
         })?);
-        let staging_dir = PathBuf::from(plan.staging_dir.as_deref().ok_or_else(|| {
-            RambootError::InvalidState("plan is missing staging_dir".into())
-        })?);
+        let staging_dir = PathBuf::from(
+            plan.staging_dir
+                .as_deref()
+                .ok_or_else(|| RambootError::InvalidState("plan is missing staging_dir".into()))?,
+        );
 
         validate_staging_containment(&staging_root, &staging_dir)?;
 
@@ -501,7 +508,10 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
             progress.on_step(
                 step_idx,
                 total_steps,
-                &format!("Writing state manifest {}", self.state_store.path().display()),
+                &format!(
+                    "Writing state manifest {}",
+                    self.state_store.path().display()
+                ),
             );
             self.state_store.save(&state)?;
             Ok(state)
@@ -520,7 +530,10 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
         let mut details = Vec::new();
 
         if Path::new(&state.source_image).is_file() {
-            details.push(format!("[OK]   Source ISO is present: {}", state.source_image));
+            details.push(format!(
+                "[OK]   Source ISO is present: {}",
+                state.source_image
+            ));
         } else {
             ok = false;
             details.push(format!(
@@ -533,7 +546,10 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
             let path = Path::new(&rec.absolute_path);
             if !path.is_file() {
                 ok = false;
-                details.push(format!("[FAIL] Missing extracted file: {}", rec.absolute_path));
+                details.push(format!(
+                    "[FAIL] Missing extracted file: {}",
+                    rec.absolute_path
+                ));
                 continue;
             }
             let meta = fs::metadata(path)?;
@@ -565,7 +581,9 @@ impl<R: CommandRunner> BootStrategy for KexecStrategy<R> {
         }
 
         match (self.kexec_loaded_probe)() {
-            Some(true) => details.push("[OK]   Kernel reports kexec image is loaded in RAM.".into()),
+            Some(true) => {
+                details.push("[OK]   Kernel reports kexec image is loaded in RAM.".into())
+            }
             Some(false) => {
                 ok = false;
                 details.push("[FAIL] Kernel reports no kexec image is currently loaded.".into());
@@ -616,7 +634,9 @@ pub fn build_kexec_cmdline(
                     "Arch Linux (archiso) kexec mode requires the ISO partition UUID".into(),
                 )
             })?;
-            format!("archisobasedir=arch img_dev=/dev/disk/by-uuid/{uuid} img_loop={iso_fs_rel_path} copytoram")
+            format!(
+                "archisobasedir=arch img_dev=/dev/disk/by-uuid/{uuid} img_loop={iso_fs_rel_path} copytoram"
+            )
         }
         DistroFamily::Ubuntu => {
             format!("boot=casper iso-scan/filename={iso_fs_rel_path} toram")
@@ -626,7 +646,9 @@ pub fn build_kexec_cmdline(
         }
         DistroFamily::Fedora => {
             if let Some(label) = iso_label {
-                format!("root=live:CDLABEL={label} iso-scan/filename={iso_fs_rel_path} rd.live.ram=1")
+                format!(
+                    "root=live:CDLABEL={label} iso-scan/filename={iso_fs_rel_path} rd.live.ram=1"
+                )
             } else {
                 format!("rd.live.image iso-scan/filename={iso_fs_rel_path} rd.live.ram=1")
             }
@@ -925,7 +947,14 @@ mod tests {
         let applied = strategy.apply(&plan, &mut NoopProgress).unwrap();
         assert_eq!(applied.mode, BootMode::Kexec);
         assert!(mock.state.borrow().loaded);
-        assert!(!mock.state.borrow().commands.iter().any(|(p, a)| p == "kexec" && a.iter().any(|f| f == "-e" || f == "--exec")));
+        assert!(
+            !mock
+                .state
+                .borrow()
+                .commands
+                .iter()
+                .any(|(p, a)| p == "kexec" && a.iter().any(|f| f == "-e" || f == "--exec"))
+        );
 
         let verify_ok = strategy.verify(&applied).unwrap();
         assert!(verify_ok.ok);
@@ -1091,7 +1120,12 @@ mod tests {
                 mode: BootMode::Kexec,
                 source_image: iso_file.to_string_lossy().to_string(),
                 staging_root: Some(workdir.to_string_lossy().to_string()),
-                staging_dir: Some(workdir.join("ramboot/arch-live").to_string_lossy().to_string()),
+                staging_dir: Some(
+                    workdir
+                        .join("ramboot/arch-live")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
                 staged_files: Vec::new(),
                 file_records: Vec::new(),
                 efi_boot_num: None,
@@ -1104,11 +1138,9 @@ mod tests {
 
         let mock = MockKexecRunner::new(false);
         let probe_state = mock.state.clone();
-        let strategy = KexecStrategy::with_runner_and_probe(
-            mock.clone(),
-            store,
-            move || Some(probe_state.borrow().loaded),
-        );
+        let strategy = KexecStrategy::with_runner_and_probe(mock.clone(), store, move || {
+            Some(probe_state.borrow().loaded)
+        });
 
         let target = StagingTarget {
             input_path: iso_file.to_string_lossy().to_string(),
