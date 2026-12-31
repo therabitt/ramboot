@@ -145,7 +145,7 @@ impl StateStore {
 
         let write_result = (|| -> std::io::Result<()> {
             file.write_all(&json)?;
-            file.write_all(b"\\n")?;
+            file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp_path, &self.path)?;
@@ -246,17 +246,15 @@ mod tests {
         let victim = parent.join("victim");
         fs::write(&victim, b"keep me").unwrap();
 
-        // The first candidate sequence for this process may have been used by
-        // earlier tests, so pre-create candidates until one matches a fresh
-        // store attempt by observing that the victim remains untouched.
-        let store = StateStore::new(&path);
-        let sequence = TEMP_FILE_SEQUENCE.load(Ordering::Relaxed);
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(
             ".state.json.tmp.{}.{}",
             std::process::id(),
             sequence
         ));
         symlink(&victim, &candidate).unwrap();
+
+        let store = StateStore::new(&path);
         store.save(&sample_state()).unwrap();
 
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
