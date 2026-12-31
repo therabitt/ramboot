@@ -719,6 +719,14 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             }
 
             if parse_boot_entries(&current.stdout).contains(&bootnum_upper) {
+                let actual_label = parse_boot_entry_label(&current.stdout, &bootnum_upper);
+                if actual_label.as_deref() != state.efi_label.as_deref()
+                    || !state.efi_label.as_deref().is_some_and(|label| label.starts_with("ramboot ("))
+                {
+                    return Err(RambootError::PreflightBlocked(format!(
+                        "refusing to delete Boot{bootnum_upper}: EFI entry label does not match the recorded Ramboot label"
+                    )));
+                }
                 self.run_checked(
                     "efibootmgr",
                     &[
@@ -1057,6 +1065,26 @@ pub(crate) fn to_efi_path(path: &Path) -> String {
         s.insert(0, '\\');
     }
     s
+}
+
+/// Returns the description associated with a specific UEFI boot number.
+pub fn parse_boot_entry_label(output: &str, bootnum: &str) -> Option<String> {
+    if bootnum.len() != 4 || !bootnum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let wanted = bootnum.to_ascii_uppercase();
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("Boot")?;
+        if rest.len() < 6 || !rest[..4].eq_ignore_ascii_case(&wanted) {
+            return None;
+        }
+        let separator = rest.as_bytes()[4];
+        if separator != b'*' && separator != b' ' {
+            return None;
+        }
+        let description = rest[5..].split('\t').next()?.trim();
+        (!description.is_empty()).then(|| description.to_string())
+    })
 }
 
 pub fn parse_boot_entries(output: &str) -> BTreeSet<String> {
