@@ -802,6 +802,7 @@ mod tests {
         buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         buf[0x40..0x44].copy_from_slice(b"PE\0\0");
         let coff = 0x44;
+        buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
         buf[coff + 2..coff + 4].copy_from_slice(&(1u16).to_le_bytes());
         buf[coff + 16..coff + 18].copy_from_slice(&(112u16).to_le_bytes());
         let opt = coff + 20;
