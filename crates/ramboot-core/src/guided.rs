@@ -284,20 +284,22 @@ impl<R: CommandRunner> EfiBootNextStrategy<R> {
         staging_dir: &Path,
         created_files: &[PathBuf],
         created_bootnum: Option<&str>,
+        expected_label: &str,
         armed_bootnext: bool,
     ) {
-        if armed_bootnext
-            && let Some(bootnum) = created_bootnum
+        if let Some(bootnum) = created_bootnum
             && let Ok(out) = self.runner.run("efibootmgr", &[])
             && out.success
-            && parse_bootnext(&out.stdout).as_deref() == Some(bootnum)
+            && parse_boot_entries(&out.stdout).contains(&bootnum.to_ascii_uppercase())
+            && parse_boot_entry_label(&out.stdout, bootnum).as_deref() == Some(expected_label)
         {
-            let _ = self
-                .runner
-                .run("efibootmgr", &["--delete-bootnext".to_string()]);
-        }
-
-        if let Some(bootnum) = created_bootnum {
+            if armed_bootnext
+                && parse_bootnext(&out.stdout).as_deref() == Some(bootnum)
+            {
+                let _ = self
+                    .runner
+                    .run("efibootmgr", &["--delete-bootnext".to_string()]);
+            }
             let _ = self.runner.run(
                 "efibootmgr",
                 &[
@@ -618,6 +620,7 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
                 &staging_dir,
                 &created_files,
                 created_bootnum.as_deref(),
+                efi_label,
                 armed_bootnext,
             );
             return Err(err);
@@ -714,18 +717,17 @@ impl<R: CommandRunner> BootStrategy for EfiBootNextStrategy<R> {
             let bootnum_upper = bootnum.to_ascii_uppercase();
             let current = self.run_checked("efibootmgr", &[])?;
 
-            if parse_bootnext(&current.stdout).as_deref() == Some(bootnum_upper.as_str()) {
-                self.run_checked("efibootmgr", &["--delete-bootnext".to_string()])?;
-            }
-
             if parse_boot_entries(&current.stdout).contains(&bootnum_upper) {
                 let actual_label = parse_boot_entry_label(&current.stdout, &bootnum_upper);
                 if actual_label.as_deref() != state.efi_label.as_deref()
                     || !state.efi_label.as_deref().is_some_and(|label| label.starts_with("ramboot ("))
                 {
                     return Err(RambootError::PreflightBlocked(format!(
-                        "refusing to delete Boot{bootnum_upper}: EFI entry label does not match the recorded Ramboot label"
+                        "refusing to modify Boot{bootnum_upper}: EFI entry label does not match the recorded Ramboot label"
                     )));
+                }
+                if parse_bootnext(&current.stdout).as_deref() == Some(bootnum_upper.as_str()) {
+                    self.run_checked("efibootmgr", &["--delete-bootnext".to_string()])?;
                 }
                 self.run_checked(
                     "efibootmgr",
@@ -1382,6 +1384,15 @@ mod tests {
             any_component_exceeds_fat32: false,
             entry_count: 5,
         }
+    }
+
+    #[test]
+    fn parses_exact_efi_entry_label_without_matching_other_boot_numbers() {
+        let output = "Boot0005* ramboot (Arch Linux)\\tHD(1,GPT,... )\\nBoot0006* Windows Boot Manager\\n";
+        assert_eq!(parse_boot_entry_label(output, "0005").as_deref(), Some("ramboot (Arch Linux)"));
+        assert_eq!(parse_boot_entry_label(output, "0006").as_deref(), Some("Windows Boot Manager"));
+        assert_eq!(parse_boot_entry_label(output, "0007"), None);
+        assert_eq!(parse_boot_entry_label(output, "000G"), None);
     }
 
     #[test]
